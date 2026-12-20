@@ -22,7 +22,12 @@ def main():
     oRequest = re.search(r'StateRequestLua\[\]\s*=\s*"([^"]+)"', sSource)
     if oRequest is None:
         raise RuntimeError("Could not find the per-key request")
-    sLua = ("local sSnapshot = [====[" + oMatch.group(1) + "]====]\n"
+    def lua_helper(sName):
+        return re.search(sName + r'\[\]\s*=\s*R"lua\((.*?)\)lua"', sSource, re.S).group(1)
+
+    sLua = ("".join("local s" + sName + " = [====[" + lua_helper(sName) + "]====]\n"
+                    for sName in ("StageLua", "CommitLua", "PageLua", "SaveResultLua")) +
+            "local sSnapshot = [====[" + oMatch.group(1) + "]====]\n"
             + "local sRequest = [====[" + oRequest.group(1) + "]====]\n") + r'''
 local nChannel = vim.fn.jobstart({vim.v.progpath, '--embed', '--headless', '-u', 'NONE', '-i', 'NONE', '-n'}, {rpc = true})
 assert(nChannel > 0)
@@ -200,7 +205,57 @@ assert(aExpired[6] == 1)
 assert(snapshot(aExpired)[6] == 0)
 api.nvim_exec_lua([[vim.api.nvim_buf_set_lines(0, 0, 1, true, {string.rep('x', 5 * 1024 * 1024)})]], {})
 local aLarge = snapshot(aExpired)
-assert(aLarge[6] == 1 and #aLarge[7][1] == 5 * 1024 * 1024)
+assert(aLarge[6] == 3)
+local function recover(aState)
+  local nRow, nColumn, aParts = 0, 0, {}
+  while nRow < aState[7][1] do
+    local aPage = api.nvim_exec_lua(sPageLua, {aState[1], aState[2], aState[7][1], nRow, nColumn})
+    assert(#aPage[3] <= 1024*1024+1)
+    if nRow > 0 and nColumn == 0 then table.insert(aParts, '\n') end
+    table.insert(aParts, aPage[3])
+    nRow, nColumn = aPage[1], aPage[2]
+  end
+  assert(table.concat(aParts) == table.concat(api.nvim_buf_get_lines(0,0,-1,true), '\n'))
+end
+recover(aLarge)
+api.nvim_exec_lua([[
+  vim.api.nvim_buf_set_name(0, vim.fn.tempname() .. '-vim-motions-buffer')
+  vim.bo.buftype = 'acwrite'
+  _G.aNotices = {}
+  vim.rpcnotify = function(_, ...) table.insert(_G.aNotices, {...}) end
+]], {})
+local sDense = string.rep('x\n', 32768)
+api.nvim_exec_lua(sStageLua, {sDense, true})
+api.nvim_exec_lua(sStageLua, {'partial', false})
+api.nvim_exec_lua(sCommitLua, {-1, ' line\n'})
+assert(api.nvim_buf_line_count(0) == 32770)
+assert(api.nvim_buf_get_lines(0,-2,-1,true)[1] == '')
+assert(api.nvim_buf_get_lines(0,-3,-2,true)[1] == 'partial line')
+assert(api.nvim_exec_lua(sPageLua, {aLarge[1], aLarge[2], 1, 0, 0}) == false)
+local aDense = snapshot()
+api.nvim_command('write')
+assert(api.nvim_exec_lua('return vim.bo.modified', {}))
+assert(vim.deep_equal(api.nvim_exec_lua('return _G.aNotices[#_G.aNotices]', {}),
+                      {'vim_motions_save', aDense[1], aDense[2]}))
+recover(aDense)
+api.nvim_exec_lua(sSaveResultLua, {aDense[1], aLarge[2], true})
+assert(api.nvim_exec_lua('return vim.bo.modified', {}))
+api.nvim_exec_lua(sSaveResultLua, {aDense[1], aDense[2], true})
+assert(not api.nvim_exec_lua('return vim.bo.modified', {}))
+api.nvim_exec_lua([[
+  _G.aNotices = {}
+  vim.api.nvim_buf_set_lines(0, 0, 1, true, {'one'})
+  vim.api.nvim_buf_set_lines(0, 0, 1, true, {'two'})
+]], {})
+assert(vim.deep_equal(api.nvim_exec_lua('return _G.aNotices', {}),
+                      {{'vim_motions_changed', aDense[1]}}))
+local nForeign = api.nvim_create_buf(false, true)
+api.nvim_set_current_buf(nForeign)
+assert(not pcall(snapshot, aDense))
+assert(not pcall(api.nvim_exec_lua, sCommitLua, {aDense[1], 'bad'}))
+assert(api.nvim_buf_get_lines(0,0,-1,true)[1] == '')
+api.nvim_set_current_buf(aDense[1])
+api.nvim_exec_lua('vim.g.vim_motions_buffer = nil', {})
 assert(api.nvim_exec_lua('return _G.__vim_motions_sync.sJournal.nBytes', {}) <= 4 * 1024 * 1024)
 
 local sFile = vim.fn.tempname()

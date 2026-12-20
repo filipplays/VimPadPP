@@ -60,9 +60,14 @@ For example, the input key `j` is sent as the notification
 inside the string. The encoder writes multi-byte numbers in big-endian order.
 
 The process starts with the staged `vim-motions-init.lua`. That bootstrap
-loads bundled defaults and then an optional user configuration. Its buffer
-write handler sends a save notification to the host, which performs the save
-after pending state has been applied. Normal response polling uses a timer;
+loads bundled defaults and then an optional user configuration. The first host upload pins the temporary
+acwrite buffer and installs its buffer-local write handler, replacing the
+legacy bootstrap handler where necessary. A foreign buffer fails synchronization
+before its text can replace the host document. A write notification identifies
+the buffer and changedtick. After applying that revision the host checks the
+active document and the Notepad++ save result, then acknowledges the write
+through Lua. Only a successful acknowledgement for the same tick clears
+Neovim’s modified flag. Unconfirmed saves produce a Neovim error. Normal response polling uses a timer;
 startup and synchronization that replaces Neovim text with the host's text also
 make blocking RPC calls. Each blocking RPC has one five-second deadline shared
 by its write, partial reads, and intervening notifications. Parent-to-child writes
@@ -86,6 +91,69 @@ messages pass through to Scintilla. Reloading configurations releases all docume
 sessions and recreates the visible sessions. This also discards pending Vim input
 in those sessions. The native backend currently has no plugin-config loader.
 
+## Yank highlighting
+
+The optional [yank setting](../README.md#yank-highlighting) registers a
+buffer-local Lua `TextYankPost` callback during Neovim configuration.
+Only explicit yanks outside macro playback send a `vimpad_yank` notification.
+It carries the buffer ID, changedtick, first and last marked lines, timeout,
+RGB color and view epoch. It never includes register contents. Resuming a
+document advances the view epoch so queued notifications from an earlier
+attachment cannot flash in the new view.
+
+After applying matching state, the backend maps visible Scintilla display
+rows to the inclusive line range. Blank lines and wrapped segments count.
+The [shared editor overlay](../plugin/src/backends/common/editor_overlay.cpp)
+clips the translucent band to the text area. EasyMotion uses the same window
+and bitmap code with a separate painter. A new yank replaces the previous
+flash. The existing response timer expires it. Edits, view changes and
+EasyMotion activation clear it early.
+
+## EasyMotion line jumps
+
+The [bundled module](../plugin/src/plugins/easymotion/) is available in both
+Neovim DLLs. Staging copies its Lua entry point to
+`neovim/lua/vimpad/easymotion.lua`. A startup command adds the distribution
+directory to the runtime path before loading even a preserved bootstrap.
+[Mappings](../README.md#easymotion-line-jumps) are opt-in.
+
+Lua requests `vimpad_jump_begin` with the direction, buffer, tick and cursor.
+The shared MessagePack reader answers reverse requests during polling and
+blocking calls. The host checks the active view and synchronized revision,
+then maps visible Scintilla display rows to unique logical lines. It skips
+blank lines, hidden contents and clipped targets. The C++ motion component
+assigns prefix-free labels nearest first. A nonactivating layered Win32
+window draws a dimmer and opaque red labels over the text area.
+
+The host returns a token immediately. Lua reads the next key with
+`getcharstr()`, preserving fast typeahead in Neovim. Each `vimpad_jump_key`
+request rechecks the token, view geometry and text. The response cancels,
+narrows the labels or gives a one-based row and zero-based byte column.
+Lua rechecks the buffer, tick and cursor before moving. Neovim may answer
+an outstanding state request during a reverse call, before the move.
+The final `vimpad_jump_clear` notification schedules another state sample
+so the Scintilla caret updates without another key.
+
+View detachment, losing focus, a click or invalidated geometry cancels the
+overlay and interrupts the input wait. Ordinary pending Vim commands retain
+their document-session behavior. The overlay never writes to the document.
+
+## Document synchronization
+
+Initial load and external changes use a host snapshot. The backend normalizes
+line endings as it stages Lua strings of up to 1 MiB or 32,768 line breaks per
+RPC. The final atomic request checks buffer identity, joins partial lines, sets
+the buffer in batches, positions the cursor and establishes the checkpoint.
+The final request still has a five-second deadline. Staging and recovery use
+memory proportional to the document size. The atomic call serializes the
+operations without providing transactional rollback.
+
+When host text changes during pending input, the next key uses the same fast
+mode query and cancellation path as mouse preparation. It drains outstanding
+requests, uploads the host text and sends queued keys followed by the new key.
+Host text wins a conflict. An incomplete motion is cancelled and uncommitted
+Neovim edits are not merged with external edits.
+
 The Neovim state helper is installed during authoritative host-to-Neovim
 synchronization. Per-key requests invoke it with the last applied buffer,
 `changedtick`, journal epoch, and edit sequence. The nine-field result is
@@ -93,7 +161,12 @@ synchronization. Per-key requests invoke it with the last applied buffer,
 [mode, visual-anchor, selection-option]]`. Kind 0 omits text, kind 1 carries a
 full line snapshot, and kind 2 carries ordered
 `[sequence, first-line, last-line, replacement-lines]`
-updates. Line ranges are zero-based and end-exclusive; `[-1, -1, []]` marks a
+updates. Kind 3 carries the line count for paged recovery when the snapshot
+exceeds 32,768 lines or 1 MiB. The host fetches bounded ranges, splitting
+oversized lines by byte offset. Each request checks buffer and tick. A stale
+page discards the assembled text and requests another snapshot. The host
+applies a complete recovery only after rechecking the document.
+Line ranges are zero-based and end-exclusive; `[-1, -1, []]` marks a
 sequence entry where only `changedtick` advanced.
 
 The helper uses `nvim_buf_attach()` callbacks to retain actual edits rather
@@ -101,7 +174,10 @@ than inferring a command's scope. Issuing a response does not release edits:
 a later request acknowledging an issued checkpoint releases its older history.
 This lets discarded state responses be retried without losing text changes.
 Retention is bounded to 1,024 entries and approximately 4 MiB of payload plus
-per-entry accounting. Expired checkpoints, reloads, detach, buffer switches,
+per-entry and per-line accounting. Oversized edits invalidate the journal
+before collecting replacement lines. A coalesced change notification schedules
+a state request through the response timer, including for edits and writes
+initiated without keyboard input. Expired checkpoints, reloads, detach, buffer switches,
 and untracked tick changes fall back to a full snapshot with a fresh baseline
 where needed. The epoch distinguishes journal lifetimes; the sequence orders
 callbacks independently of buffer ticks.
@@ -111,9 +187,13 @@ and evolving line count before applying it. It maps line boundaries through
 Scintilla, uses one line-ending style for replacement text, and
 limits prefix/suffix comparisons to replacement ranges. Both editors retain
 one empty logical line after a delete-all update. Full recovery snapshots use
-the same replacement helper over the whole document. Existing full-text
-Scintilla comparisons still protect against external edits; this path does
-not yet replace those checks with modification notifications. Mixed line endings
+the same replacement helper over the whole document. Notepad++ forwards insert/delete
+SCN_MODIFIED events from both views to the session for the actual Scintilla
+document. Backend writes are guarded. Unchanged revisions and length avoid
+full reads. A changed revision, resumed view, masked notifications or standalone
+host triggers comparison against a mirror of up to 64 KiB per block using
+SCI_GETRANGEPOINTER. Replacements rebuild the touched blocks. The first
+line ending on upload sets the replacement style, with editor mode as fallback. Mixed line endings
 can change during replacement; see the
 [line-ending review finding](neovim-review-findings.md#7-p2-edits-silently-change-existing-mixed-line-endings).
 
@@ -146,7 +226,8 @@ once. Arrays use `array16` or `array32` according to their length. Frames are
 limited to 32 MiB, individual payloads to 16 MiB, and complete value trees to
 524,288 values. Decoding additionally budgets 64 MiB for value storage and
 string payloads across the whole tree; allocation failure becomes an ordinary
-communication failure. Documents exceeding these response limits fail cleanly.
+communication failure. These are per-message limits. A document can span multiple messages.
+An invalid frame still triggers global failure cleanup.
 The existing response timer still schedules polling.
 
 ## Verification boundaries
@@ -163,6 +244,12 @@ view and document switches, Unicode input, shortcuts, and interactions with
 other plugins. Tests that send messages directly to Scintilla can exercise the
 subclass while bypassing Notepad++ keyboard routing and shortcuts; exercise
 the normal application input path as well when testing those interactions.
+
+The [RPC transport runner](../plugin/tests/neovim/rpc_transport_test.py)
+includes a `paged` case. A temporary Lua mapping schedules an 8 MiB change
+after input stops. The Windows harness compares every byte of the resulting
+33 MiB Scintilla document. This covers both directions of paged transfer
+and idle edit delivery through the standalone DLL.
 
 Build and test targets write files. Functional test targets format all JSON
 fixtures; fuzzing replaces generated output and may remove `plugin/.nvimlog`.

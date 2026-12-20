@@ -46,6 +46,14 @@ def portable():
             f"plugin/tests/neovim/{sTest}_test.cpp", "-o", pExecutable,
         ])
         aResults.append(bBuilt and run_check(sTest, [pExecutable]))
+    pMotion = pBuild / "motion"
+    bBuilt = run_check("motion-build", [
+        os.environ.get("CXX_PORTABLE", "clang++"), "-std=c++20", "-Wall", "-Wextra",
+        "-Wpedantic", "-fsanitize=address,undefined", "-Iplugin/src/plugins/easymotion",
+        "plugin/src/plugins/easymotion/motion.cpp", "plugin/tests/easymotion/motion_test.cpp",
+        "-o", pMotion,
+    ])
+    aResults.append(bBuilt and run_check("motion", [pMotion]))
     for sTest in ("state_snapshot", "plugin_config", "selection_sync", "bootstrap_config"):
         aResults.append(run_check(sTest, [
             sys.executable, f"plugin/tests/neovim/{sTest}_test.py",
@@ -71,8 +79,10 @@ def build():
         ("DocumentManagerTests", "passthrough_test.cpp", [
             "-DTEST_DOCUMENT_MANAGER", "-DVIM_MOTIONS_BUILD",
             *[f"plugin/src/backends/common/{sFile}.cpp" for sFile in (
-                "backend_manager", "backend_common", "editor_text", "scintilla_editor", "helpers")],
-            "plugin/src/backends/neovim/neovim_backend.cpp", "-lcomctl32",
+                "backend_manager", "backend_common", "editor_text", "scintilla_editor", "editor_overlay", "helpers")],
+            "plugin/src/backends/neovim/neovim_backend.cpp",
+            *[f"plugin/src/plugins/easymotion/{sFile}.cpp" for sFile in ("motion", "targets", "overlay")],
+            "-lcomctl32", "-lgdi32",
         ]),
     ]
     for sName, sFile, aExtra in aTests:
@@ -83,10 +93,20 @@ def build():
             f"plugin/tests/neovim/{sFile}", *aExtra, "-o", P_BUILD / f"{sName}.exe",
             "-static", "-static-libgcc", "-static-libstdc++",
         ]))
+    aResults.append(build_motion())
     return all(aResults)
 
 
-def integration():
+def build_motion():
+    return run_check("EasyMotionTests-build", [
+        os.environ.get("CXX_WINDOWS", "x86_64-w64-mingw32-g++"), "-std=c++20",
+        "-Wall", "-Wextra", "-Wpedantic", "-Wno-cast-function-type",
+        "-Iplugin/src/backends/common", "plugin/tests/easymotion/integration_test.cpp",
+        "-o", P_BUILD / "EasyMotionTests.exe", "-static", "-static-libgcc", "-static-libstdc++",
+    ])
+
+
+def integration(bMotionOnly=False):
     aResults = []
     # Never inherit a developer's preserved init files or write test settings
     # into their build runtime. The source bootstrap is used for every run.
@@ -98,10 +118,23 @@ def integration():
         for sName in ("init.lua", "init.vim"):
             (pRuntime / "neovim" / sName).unlink(missing_ok=True)
         shutil.copy2(P_PLUGIN / "src/neovim_init.lua", pRuntime / "neovim/vim-motions-init.lua")
+        pMotionConfig = pRuntime / "config/init.lua"
+        pMotionConfig.parent.mkdir()
+        pSettings = pMotionConfig.parent / "vimpad.lua"
+        pSettings.write_text("return {yank_highlight = {timeout_ms = 600, color = '#40C080'}}")
+        pMotionConfig.write_text("""
+local motion = require('vimpad.easymotion')
+vim.keymap.set('n', '<C-j>', motion.down)
+vim.keymap.set('n', '<C-k>', motion.up)
+""")
+        aResults.append(run_check("EasyMotionTests", ["wine", "EasyMotionTests.exe"], pRuntime, nTimeout=30))
+        if bMotionOnly:
+            return all(aResults)
+        pMotionConfig.unlink()
+        pSettings.unlink()
         for sName in ("HostKeyTests", "MouseSelectionTests", "NeovimIntegrationTests", "FailureCleanupTests"):
             aResults.append(run_check(sName, ["wine", f"{sName}.exe"], pRuntime))
         pConfig = pRuntime / "config"
-        pConfig.mkdir()
         (pConfig / "vimpad.lua").write_text(
             'return {passthrough_keys = {"<C-s>", "<C-Tab>", "<C-S-Tab>"}}\n'
         )
@@ -114,9 +147,13 @@ def integration():
     return all(aResults)
 
 
+def easymotion():
+    return build_motion() and integration(bMotionOnly=True)
+
+
 def main():
     oParser = argparse.ArgumentParser(description=__doc__)
-    oParser.add_argument("stage", choices=("portable", "build", "integration"))
+    oParser.add_argument("stage", choices=("portable", "build", "integration", "easymotion"))
     oArgs = oParser.parse_args()
     return 0 if globals()[oArgs.stage]() else 1
 

@@ -25,6 +25,13 @@ finding numbers are kept so existing references remain usable. Other source
 changes are in progress in the shared working tree. The findings below describe
 the original reviewed code unless a status note says otherwise.
 
+**2026-12-20 update.** Findings 1–3 below describe earlier behavior.
+The working tree now drains pending commands on external changes, confirms
+saves against the requested revision and polls changes from idle Neovim.
+See [unreleased changes](unreleased.md) for the verification limits and
+[document synchronization](architecture.md#document-synchronization) for
+the current design. Mixed line endings remain a known limitation.
+
 ## Synchronization and recovery
 
 ### 1. [P1] External edits can terminate the session and discard pending input

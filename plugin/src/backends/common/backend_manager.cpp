@@ -73,6 +73,7 @@ Manager::VimSubclassProc(HWND hWindow, UINT nMessage, WPARAM wParam, LPARAM lPar
         return 0;
     return DefSubclassProc(hWindow, nMessage, wParam, lParam);
 }
+void Manager::NotifyModified(HWND) {}
 void Manager::ActivateDocument(HWND, UINT_PTR) {}
 void Manager::CloseDocument(UINT_PTR) {}
 #else
@@ -214,6 +215,16 @@ BOOL Manager::InstallVim(HWND hWindow)
         }
     }
     return TRUE;
+}
+
+void Manager::NotifyModified(HWND hWindow)
+{
+    if (m_bDisabled || !m_aViews.contains(hWindow))
+        return;
+    const auto nDocument = SendMessageW(hWindow, Scintilla::GETDOCPOINTER, 0, 0);
+    auto       it        = m_aDocuments.find(nDocument);
+    if (it != m_aDocuments.end() && it->second.pBackend)
+        static_cast<Backend_NVIM *>(it->second.pBackend.get())->OnModified();
 }
 
 void Manager::ActivateDocument(HWND hWindow, UINT_PTR nBufferId)

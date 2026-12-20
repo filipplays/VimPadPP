@@ -13,12 +13,12 @@ ifneq ($(words $(BACKENDS)),1)
 $(error BACKENDS must be both, native, or nvim)
 endif
 NATIVE_SOURCES := $(addprefix src/backends/native/,native_backend.cpp vim_engine.cpp vim_commands.cpp vim_motions.cpp vim_actions.cpp vim_operators.cpp)
-NEOVIM_SOURCES := src/backends/neovim/neovim_backend.cpp
+NEOVIM_SOURCES := src/backends/common/editor_overlay.cpp src/backends/neovim/neovim_backend.cpp $(addprefix src/plugins/easymotion/,motion.cpp targets.cpp overlay.cpp)
 CXXFLAGS_NATIVE += -DENABLE_NATIVE_BACKEND
 CORE_SOURCES := src/backends/common/backend_manager.cpp src/backends/common/backend_common.cpp src/backends/common/editor_text.cpp src/backends/common/scintilla_editor.cpp src/backends/common/helpers.cpp
 CORE_SOURCES_NATIVE := $(CORE_SOURCES) $(NATIVE_SOURCES)
 CORE_SOURCES_NEOVIM := $(CORE_SOURCES) $(NEOVIM_SOURCES)
-CORE_HEADERS := $(wildcard include/*.h src/backends/common/*.h src/backends/native/*.h src/backends/neovim/*.h)
+CORE_HEADERS := $(wildcard include/*.h src/backends/common/*.h src/backends/native/*.h src/backends/neovim/*.h src/plugins/easymotion/*.h)
 # -mwindows selects a GUI entry point and -municode selects wWinMain.
 LDFLAGS := -mwindows -municode
 # Link MinGW's C/C++ support code into VimMotions.dll so deployment does not
@@ -120,10 +120,10 @@ fuzz-seed-native: $(SCINTILLA_DLL) $(VIM_MOTIONS_DLL)
 nvim: $(NVIM_APP) $(NVIM_DLL) $(NVIM_PLUGIN_DLL) $(NVIM_BUILD_DIR)/Scintilla.dll $(NVIM_BUILD_DIR)/Scintilla-License.txt stagenvim
 
 $(NVIM_DLL): $(CORE_SOURCES_NEOVIM) $(CORE_HEADERS) | $(NVIM_BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -DVIM_MOTIONS_BUILD -shared $(CORE_SOURCES_NEOVIM) -o $@ -lcomctl32 $(RUNTIME_LDFLAGS)
+	$(CXX) $(CXXFLAGS) -DVIM_MOTIONS_BUILD -shared $(CORE_SOURCES_NEOVIM) -o $@ -lcomctl32 -lgdi32 $(RUNTIME_LDFLAGS)
 
 $(NVIM_PLUGIN_DLL): src/notepadpp_plugin.cpp $(CORE_SOURCES_NEOVIM) $(CORE_HEADERS) | $(NVIM_BUILD_DIR)
-	$(CXX) $(CXXFLAGS) -DVIM_MOTIONS_BUILD -shared src/notepadpp_plugin.cpp $(CORE_SOURCES_NEOVIM) -o $@ -lcomctl32 -lshell32 $(RUNTIME_LDFLAGS)
+	$(CXX) $(CXXFLAGS) -DVIM_MOTIONS_BUILD -shared src/notepadpp_plugin.cpp $(CORE_SOURCES_NEOVIM) -o $@ -lcomctl32 -lgdi32 -lshell32 $(RUNTIME_LDFLAGS)
 
 # Neovim backend: build and install.
 # Targeting notepad
@@ -136,6 +136,8 @@ installnvim: nvim
 stagenvim: | $(NVIM_BUILD_DIR)
 	@test -f "$(NEOVIM_DIR)/bin/nvim.exe" || (echo "Missing $(NEOVIM_DIR)/bin/nvim.exe." >&2; exit 1)
 	python3 copy_neovim.py "$(NEOVIM_DIR)" "$(NVIM_BUILD_DIR)/neovim" --bootstrap src/neovim_init.lua
+	mkdir -p "$(NVIM_BUILD_DIR)/neovim/lua/vimpad"
+	cp src/plugins/easymotion/easymotion.lua "$(NVIM_BUILD_DIR)/neovim/lua/vimpad/"
 
 # Shared host and Scintilla dependencies.
 $(APP): HOST_FLAGS := $(CXXFLAGS_NATIVE)
@@ -251,3 +253,7 @@ ci-nvim-build:
 
 ci-nvim-integration:
 	python3 tests/ci/run_checks.py integration
+
+.PHONY: test-easymotion
+test-easymotion: nvim
+	python3 tests/ci/run_checks.py easymotion

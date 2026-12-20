@@ -242,7 +242,7 @@ x86_64-w64-mingw32-g++ -std=c++20 -Wall -Wextra -Wpedantic \
   plugin/tests/neovim/passthrough_test.cpp plugin/src/backends/common/backend_manager.cpp \
   plugin/src/backends/common/backend_common.cpp plugin/src/backends/common/editor_text.cpp \
   plugin/src/backends/common/scintilla_editor.cpp plugin/src/backends/common/helpers.cpp \
-  plugin/src/backends/neovim/neovim_backend.cpp -o /private/tmp/DocumentManagerTests.exe \
+  plugin/src/backends/common/editor_overlay.cpp plugin/src/backends/neovim/neovim_backend.cpp plugin/src/plugins/easymotion/*.cpp -lgdi32 -o /private/tmp/DocumentManagerTests.exe \
   -lcomctl32 -static -static-libgcc -static-libstdc++
 ```
 
@@ -315,6 +315,21 @@ after re-enabling. A second failure is detected inside the keyboard hook and
 checks that the triggering shortcut also reaches the host. It also checks that
 ordinary input does not recreate sessions while disabled. It does not run
 Notepad++ itself.
+
+## EasyMotion
+
+The same Windows harness checks yank highlighting on single and multiple
+lines, repeated yanks, expiry, wrapped rows, document switches, editing
+and EasyMotion activation. The portable configuration test verifies default
+and custom colors and durations, Visual yanks, deletes and macro playback.
+
+Run `make -C plugin ci-portable` for label generation, matching and cancellation.
+Run `make -C plugin test-easymotion` for the staged Lua module, embedded
+Neovim and Scintilla. The integration suite also runs this test. It checks
+focus and overlay visibility, jump destinations, rapid input, cancellation,
+UTF-8, wrapping, hidden lines, document switches, and unchanged text, undo
+and modified state. Check theme contrast, placement
+at different display scales and real shortcuts separately in Notepad++.
 
 ## Neovim mouse selections
 

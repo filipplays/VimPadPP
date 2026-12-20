@@ -133,6 +133,26 @@ A missing file or omitted `passthrough_keys` means the list is empty. Invalid
 settings or key names report an error and prevent Vim from being enabled.
 The native backend does not load these settings.
 
+### Yank highlighting
+
+To flash copied lines, add `yank_highlight = true,` inside the table returned
+by `config/vimpad.lua`. This enables a translucent gold flash for 150 ms.
+You can customize either setting with a table instead.
+
+```lua
+return {
+  yank_highlight = { timeout_ms = 250, color = "#FFD166" },
+}
+```
+
+Keep any existing settings in the same table. Save and select **Reload
+VimPad++ and Neovim configs**. Try `yy`, `3yy` or a Visual selection followed
+by `y`. Even a partial-line yank such as `yw` highlights the entire visible
+line. Deletes and macro playback do not trigger a flash.
+
+Use an integer from 1 to 60000 for `timeout_ms` and a six-digit `#RRGGBB`
+color. Omit `yank_highlight` or set it to `false` to disable the feature.
+
 ### Neovim settings
 
 Use **Open Neovim config** to open `neovim/init.lua`, creating it if missing.
@@ -186,6 +206,29 @@ It also adds `config/` and `config/after/` to Neovim's runtime search path.
 **Open config folder** opens `config/`. Your usual Neovim init file
 is not loaded automatically. Configuration and plugins may behave differently
 from a normal Neovim UI; test them in this integration.
+
+### EasyMotion line jumps
+
+The Neovim backend bundles `vimpad.easymotion`. Add whichever Normal mode
+mappings you want to `config/init.lua` or `neovim/init.lua`.
+
+```lua
+local motion = require("vimpad.easymotion")
+vim.keymap.set("n", "<C-j>", motion.down)
+vim.keymap.set("n", "<C-k>", motion.up)
+vim.keymap.set("n", "<leader><leader>j", motion.down)
+vim.keymap.set("n", "<leader><leader>k", motion.up)
+```
+
+With these mappings, press Ctrl+J for lines below the cursor or Ctrl+K for
+lines above. Type the red label to jump to the first nonblank character.
+Nearby lines get the shortest labels, starting with `h`, `k` and `l`. A partial
+label narrows the choices. Esc cancels. Blank lines, folded contents and
+offscreen targets are skipped. The overlay clears when the view changes.
+
+No shortcuts are assigned automatically. Set your leader before defining
+leader mappings. Remove any chosen shortcuts from `passthrough_keys` so they
+reach Neovim.
 
 ### Apply configuration changes
 
@@ -262,6 +305,8 @@ and their limits.
   engine; `plugin/src/backends/common/` has shared editor and backend code.
 - `plugin/src/main.cpp` is a standalone Scintilla host used for development.
 - `plugin/src/neovim_init.lua` is the committed Neovim bootstrap script.
+- `plugin/src/plugins/easymotion/` contains the Lua entry points and the
+  C++ label, viewport and overlay code.
 - `plugin/tests/` contains functional and focused protocol tests;
   `plugin/tests_fuzzing/` contains differential fuzzing tools.
 - `docs/` holds project documentation.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../plugins/easymotion/overlay.h"
 #include "../common/backend_common.h"
 #include "../common/editor_text.h"
 #include "../common/host_key.h"
@@ -15,7 +16,7 @@
 class Backend_NVIM : public Backend
 {
   public:
-    explicit Backend_NVIM(HWND hWindow, void (*pSaveHandler)(HWND))
+    explicit Backend_NVIM(HWND hWindow, bool (*pSaveHandler)(HWND))
         : Backend(hWindow), m_sEditor(hWindow), m_pSaveHandler(pSaveHandler)
     {
     }
@@ -29,6 +30,7 @@ class Backend_NVIM : public Backend
         m_pFailureHandler = pHandler;
         m_pFailureContext = pContext;
     }
+    void OnModified();
     void SuspendView();
     bool ResumeView(HWND hWindow);
 
@@ -54,7 +56,16 @@ class Backend_NVIM : public Backend
         HANDLE                   hInput    = nullptr;
         HANDLE                   hOutput   = nullptr;
         unsigned                 nId       = 0;
-        std::string              sText;
+        std::vector<std::string> aBlocks;
+        size_t                   nLength          = 0;
+        uint64_t                 nHostRevision    = 0;
+        uint64_t                 nAppliedRevision = 0;
+        bool                     bVerifyText      = true;
+        bool                     bRefresh         = false;
+        int64_t                  nPinnedBuffer    = -1;
+        int64_t                  nSaveTick        = -1;
+        bool                     bSaving          = false;
+        std::string              sEol;
         bool                     bFailed = false;
         std::string              sIncoming;
         MsgPackFrame             sIncomingFrame;
@@ -72,8 +83,8 @@ class Backend_NVIM : public Backend
         LRESULT                  nKnownCaret        = 0;
         LRESULT                  nRequestedCaret    = 0;
         bool                     bApplyingState     = false;
-        bool                     bSavePending       = false;
-        Mode                     eMode              = Mode::Normal;
+
+        Mode                     eMode = Mode::Normal;
         std::vector<std::string> aPendingKeys;
     };
     enum class SyncResult
@@ -83,9 +94,37 @@ class Backend_NVIM : public Backend
         RESYNC,
         FAILED
     };
+    struct Yank
+    {
+        bool          bEnabled   = false;
+        int64_t       nViewEpoch = 0;
+        EditorOverlay sOverlay;
+        EditorArea    sArea;
+        int64_t       nTick = -1, nFirst = 0, nLast = 0;
+        DWORD         nColor   = 0;
+        ULONGLONG     nTimeout = 0, nExpires = 0;
+    } m_sYank;
+    void       ClearYank();
+    EditorArea YankArea();
+    void       ShowYank();
+    struct Jump
+    {
+        EasyMotion::Motion  sMotion;
+        EasyMotion::View    sView;
+        EasyMotion::Overlay sOverlay;
+        int64_t             nToken = 0, nRow = 0;
+        int                 nDirection = 0;
+        LRESULT             nCaret     = 0;
+        uint64_t            nRevision  = 0;
+        ULONGLONG           nNextCheck = 0;
+    } m_sJump;
+    int64_t    m_nNextToken = 0;
+    bool       HandleRequest(const Value &sRequest, ULONGLONG nDeadline);
+    bool       JumpValid();
+    void       ClearJump(bool bInterrupt);
     Session    m_sSession;
     EditorText m_sEditor;
-    void (*m_pSaveHandler)(HWND)           = nullptr;
+    bool (*m_pSaveHandler)(HWND)           = nullptr;
     void (*m_pFailureHandler)(void *)      = nullptr;
     void                *m_pFailureContext = nullptr;
     HWND                 m_hCommandBar     = nullptr;
@@ -138,7 +177,10 @@ class Backend_NVIM : public Backend
     bool        SendKey(const std::string &sKey);
     std::string GetEditorText();
     bool        ContainsNoNulBytes(const std::string &sText);
-    std::string NormalizeLineEndingsToLf(const std::string &sText);
+    bool        HostChanged();
+    void        ReplaceMirror(size_t nStart, size_t nEnd, const std::string &sText, size_t nOffset, size_t nLength);
+    bool        FinishSave(bool bApplied);
+    SyncResult  ReadSnapshot(int64_t nTick, int64_t nLines, std::string &sText);
     std::string RestoreDocumentLineEndings(const std::string &sText);
     std::string DocumentLineEnding();
     void        InvalidateSyncedRevision();

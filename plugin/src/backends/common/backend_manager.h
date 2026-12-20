@@ -9,7 +9,8 @@ class Manager
     BOOL InstallVim(HWND hWindow);
     BOOL UninstallVim(HWND hWindow);
     BOOL NotifyCaretMoved(HWND hWindow, LRESULT nPosition);
-    void SetSaveHandler(void (*pHandler)(HWND)) { m_pSaveHandler = pHandler; }
+    void NotifyModified(HWND hWindow);
+    void SetSaveHandler(bool (*pHandler)(HWND)) { m_pSaveHandler = pHandler; }
     void SetFailureHandler(void (*pHandler)()) { m_pFailureHandler = pHandler; }
     void ActivateDocument(HWND hWindow, UINT_PTR nBufferId);
     void CloseDocument(UINT_PTR nBufferId);
@@ -53,6 +54,6 @@ class Manager
 #if defined(ENABLE_NATIVE_BACKEND)
     std::unordered_map<HWND, std::unique_ptr<Backend>> m_aSessions;
 #endif
-    void (*m_pSaveHandler)(HWND) = nullptr;
+    bool (*m_pSaveHandler)(HWND) = nullptr;
     void (*m_pFailureHandler)()  = nullptr;
 };

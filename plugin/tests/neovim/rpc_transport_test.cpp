@@ -95,7 +95,7 @@ int main()
         if (sMethod == "nvim_eval")
             sResult = String("");
         if (sMethod == "nvim_exec_lua")
-            sResult = Bytes({0x92, 0xa0, 0x90}); // Valid empty plugin config.
+            sResult = Bytes({0x93, 0xa0, 0x90, 0xc2}); // Valid empty plugin config.
         if (sMethod == "nvim_call_atomic")
         {
             // Three atomic results, including the accepted journal checkpoint.
@@ -195,7 +195,29 @@ int main(int nArgumentCount, char **aArguments)
     if (!hDialogHook)
         return 2;
     bool bOk = true;
-    if (sMode == "large")
+    if (sMode == "paged")
+    {
+        // Exceed the frame limit on upload, then the journal budget on an
+        // idle edit. Verify the entire result including the untouched tail.
+        const std::string sLine = std::string(255, 'a') + "\n";
+        std::string       sText;
+        sText.reserve(33 * 1024 * 1024);
+        for (size_t i = 0; i < 33 * 4096; ++i)
+            sText += sLine;
+        SendMessageW(hEditor, Scintilla::SETTEXT, 0, reinterpret_cast<LPARAM>(sText.c_str()));
+        SendMessageW(hEditor, Scintilla::SETSEL, 0, 0);
+        if (!pInstall(hEditor))
+            return 1;
+        SendMessageW(hEditor, WM_CHAR, 'Q', 0);
+        const auto nDeadline = GetTickCount64() + 15000;
+        while (!g_nErrors && GetTickCount64() < nDeadline && SendMessageW(hEditor, Scintilla::GETCHARAT, 0, 0) != 'b')
+            Pump(25);
+        for (size_t i = 0; i < 32768; ++i)
+            sText.replace(i * 256, 255, 255, 'b');
+        bOk = !g_nErrors && Text(hEditor) == sText;
+        bOk = pUninstall(hEditor) && bOk;
+    }
+    else if (sMode == "large")
     {
         for (const size_t nLines : {65535u, 65536u, 65537u})
         {
@@ -209,8 +231,12 @@ int main(int nArgumentCount, char **aArguments)
             SendMessageW(hEditor, WM_CHAR, 'x', 0);
             Pump(200);
             bOk = Text(hEditor) == sText.substr(1) && bOk;
+            // Leave a motion incomplete. A same-size host edit must cancel
+            // the find, preserve the edit and process x as a fresh command.
+            SendMessageW(hEditor, WM_CHAR, 'f', 0);
+            Pump(30);
             // Exercise authoritative host replacement at the same boundary.
-            sText.replace(0, 2, "bb");
+            sText.replace(0, 2, "b");
             SendMessageW(hEditor, Scintilla::SETTEXT, 0, reinterpret_cast<LPARAM>(sText.c_str()));
             SendMessageW(hEditor, Scintilla::SETSEL, 0, 0);
             SendMessageW(hEditor, WM_CHAR, 'x', 0);

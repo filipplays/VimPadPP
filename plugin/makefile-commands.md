@@ -87,6 +87,13 @@ document sessions and reloads their settings. Pending Vim commands and state
 held only in Neovim are discarded; the visible Scintilla text is retained.
 The native backend does not load these settings.
 
+## EasyMotion
+
+`make -C plugin test-easymotion` builds the Neovim runtime and runs the
+focused Windows overlay test under Wine in an isolated configuration.
+`stagenvim` updates the bundled `neovim/lua/vimpad/easymotion.lua` file.
+See [mapping examples](../README.md#easymotion-line-jumps).
+
 ## Functional tests
 
 ```sh

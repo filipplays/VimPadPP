@@ -23,7 +23,13 @@ struct FuncItem
     bool         bChecked;
     ShortcutKey *pShortcut;
 };
-struct SCNotification;
+// Prefix of Scintilla's SCNotification, through modificationType.
+struct SCNotification
+{
+    NMHDR    nmhdr;
+    intptr_t position;
+    int      ch, modifiers, modificationType;
+};
 
 namespace
 {
@@ -53,7 +59,7 @@ void OnSessionFailure()
     UpdateToggleMenu();
 }
 
-void SaveView(HWND hWindow)
+bool SaveView(HWND hWindow)
 {
     int nCurrentView = -1;
     SendMessageW(g_sNpp.hNotepad, NPPM_GETCURRENTSCINTILLA, 0, reinterpret_cast<LPARAM>(&nCurrentView));
@@ -64,9 +70,9 @@ void SaveView(HWND hWindow)
     {
         MessageBoxW(
             g_sNpp.hNotepad, L"Could not save: the active editor view changed.", PluginName, MB_OK | MB_ICONERROR);
-        return;
+        return false;
     }
-    SendMessageW(g_sNpp.hNotepad, NPPM_SAVECURRENTFILE, 0, 0);
+    return SendMessageW(g_sNpp.hNotepad, NPPM_SAVECURRENTFILE, 0, 0) != 0;
 }
 #endif
 
@@ -254,6 +260,13 @@ extern "C" __declspec(dllexport) void beNotified(SCNotification *pNotification)
 {
     if (!pNotification)
         return;
+    constexpr UINT SCN_MODIFIED = 2008;
+    constexpr int  TextChanges  = 1 | 2; // SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT
+    if (pNotification->nmhdr.code == SCN_MODIFIED && (pNotification->modificationType & TextChanges))
+    {
+        g_xManager.NotifyModified(pNotification->nmhdr.hwndFrom);
+        return;
+    }
     // SCNotification starts with the Windows NMHDR structure.
     const auto *pHeader = reinterpret_cast<const NMHDR *>(pNotification);
     if ((pHeader->hwndFrom == g_sNpp.hMainScintilla || pHeader->hwndFrom == g_sNpp.hSecondScintilla) &&

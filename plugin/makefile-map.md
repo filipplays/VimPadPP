@@ -44,7 +44,7 @@ flowchart LR
 `VISIBLE=1` shows the test window. The test runner writes to
 `tests/functional/tmp/reports/` by default. Fuzzing has its own temporary
 directory and replaces the previous fuzz run. Focused checks under
-`tests/neovim/` run through `ci-portable`, `ci-nvim-build`, and
+`tests/neovim/` and `tests/easymotion/` run through `ci-portable`, `ci-nvim-build`, and
 `ci-nvim-integration`. See the
 [test guide](tests/README.md#focused-neovim-checks) for their commands and coverage.
 

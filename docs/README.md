@@ -2,6 +2,7 @@
 
 Use these pages to find the information you need:
 
+- [Unreleased changes](unreleased.md) for release notes and verification boundaries.
 - [Project context](project-context.md): purpose, technology, constraints, and
   links to existing development documentation.
 - [Architecture](architecture.md): components, integration paths, and testing

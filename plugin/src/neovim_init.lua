@@ -27,15 +27,11 @@ end
 
 local bOk, sError = xpcall(load_config, debug.traceback)
 if bOk then
+  local nBuffer = vim.api.nvim_get_current_buf()
+  vim.g.vim_motions_buffer = nBuffer
   local sBufferName = vim.fn.tempname() .. "-vim-motions-buffer"
   vim.api.nvim_buf_set_name(0, sBufferName)
   vim.bo.buftype = "acwrite"
-  vim.api.nvim_create_autocmd("BufWriteCmd", {
-    pattern = vim.fn.fnamemodify(sBufferName, ":t"),
-    callback = function()
-      vim.rpcnotify(1, "vim_motions_save")
-      vim.bo.modified = false
-    end,
-  })
+  -- The backend installs its versioned write handler on the first upload.
 end
 vim.g.vim_motions_startup_error = bOk and "" or tostring(sError)

@@ -24,6 +24,8 @@ void Backend_NVIM::CloseHandleAndReset(HANDLE &hHandle)
 }
 void Backend_NVIM::StopNeovimProcess()
 {
+    ClearYank();
+    ClearJump(false);
     if (m_bScrollPastEnd)
     {
         (void)m_sEditor.Send(Scintilla::SETENDATLASTLINE, m_bOriginalEndAtLastLine);
@@ -111,6 +113,14 @@ bool Backend_NVIM::ReadRpcMessage(Value &sResponse, bool bWait, ULONGLONG nDeadl
                     return false;
                 m_sSession.sIncoming.erase(0, nSize);
                 m_sSession.sIncomingFrame.Reset();
+                if (sResponse.nType == 3 && !sResponse.aItems.empty() && sResponse.aItems[0].nType == 1 &&
+                    sResponse.aItems[0].nInteger == 0)
+                {
+                    if (!HandleRequest(sResponse, bWait ? nDeadline : GetTickCount64() + 5000))
+                        return false;
+                    sResponse = Value{};
+                    continue;
+                }
                 bReady = true;
                 return true;
             }
@@ -145,6 +155,156 @@ bool Backend_NVIM::ReadRpcMessage(Value &sResponse, bool bWait, ULONGLONG nDeadl
     {
         return false;
     }
+}
+
+void Backend_NVIM::ClearYank()
+{
+    m_sYank.nTick    = -1;
+    m_sYank.nExpires = 0;
+    m_sYank.sOverlay.Clear();
+}
+
+// Map only the viewport, even if the yank covers millions of document lines.
+EditorArea Backend_NVIM::YankArea()
+{
+    auto sArea = MeasureEditor(m_hWindow, m_hCommandBar);
+    if (!sArea.nLineHeight)
+        return {};
+    const auto nFirst = m_sEditor.Send(Scintilla::GETFIRSTVISIBLELINE);
+    const auto nCount = m_sEditor.Send(Scintilla::GETLINECOUNT);
+    int        nTop = -1, nBottom = 0;
+    for (int y = 0; y < sArea.nHeight; y += sArea.nLineHeight)
+    {
+        const auto nLine = m_sEditor.Send(Scintilla::DOCLINEFROMVISIBLE, nFirst + y / sArea.nLineHeight);
+        if (nLine < 0 || nLine >= nCount || nLine + 1 > m_sYank.nLast)
+            break;
+        if (nLine + 1 < m_sYank.nFirst)
+            continue;
+        if (nTop < 0)
+            nTop = y;
+        nBottom = std::min(sArea.nHeight, y + sArea.nLineHeight);
+    }
+    if (nTop < 0)
+        return {};
+    sArea.nY += nTop;
+    sArea.nHeight = nBottom - nTop;
+    return sArea;
+}
+
+void Backend_NVIM::ShowYank()
+{
+    const auto nTick = std::exchange(m_sYank.nTick, -1);
+    if (nTick != m_sSession.nSyncedChangedTick || m_sJump.nToken || GetFocus() != m_hWindow ||
+        !IsWindowVisible(m_hWindow))
+        return;
+    m_sYank.sArea     = YankArea();
+    const auto &sArea = m_sYank.sArea;
+    if (!sArea.nHeight)
+        return;
+    // UpdateLayeredWindow expects premultiplied BGRA, here at 35% opacity.
+    constexpr DWORD Alpha = 90;
+    const auto  channel = [&](unsigned nShift) { return (((m_sYank.nColor >> nShift) & 255) * Alpha / 255) << nShift; };
+    const DWORD nPixel  = (Alpha << 24) | channel(16) | channel(8) | channel(0);
+    if (m_sYank.sOverlay.Show(
+            m_hWindow, sArea, L"VimPad++ Yank", [&](HDC, DWORD *pPixels)
+            { std::fill_n(pPixels, static_cast<size_t>(sArea.nWidth) * sArea.nHeight, nPixel); }))
+        m_sYank.nExpires = GetTickCount64() + m_sYank.nTimeout;
+    else
+        ClearYank();
+}
+
+void Backend_NVIM::ClearJump(bool bInterrupt)
+{
+    if (!m_sJump.nToken)
+        return;
+    m_sJump.nToken = 0;
+    m_sJump.sMotion.Clear();
+    m_sJump.sOverlay.Clear();
+    m_sJump.sView = {};
+    if (bInterrupt && !m_sSession.bFailed && !SendKey("<Esc>"))
+        StopAndReportError(L"Could not cancel EasyMotion.");
+}
+
+bool Backend_NVIM::JumpValid()
+{
+    return m_sJump.nToken && GetFocus() == m_hWindow && IsWindowVisible(m_hWindow) &&
+           !IsIconic(GetAncestor(m_hWindow, GA_ROOT)) &&
+           m_sEditor.Send(Scintilla::GETDOCPOINTER) == m_sSession.nDocument &&
+           m_sSession.nHostRevision == m_sJump.nRevision && m_sEditor.Caret() == m_sJump.nCaret &&
+           EasyMotion::Collect(m_hWindow, m_hCommandBar, m_sJump.nRow, m_sJump.nDirection) == m_sJump.sView;
+}
+
+// Reverse requests run inside the pipe reader. Never call back into Neovim
+// while building the response, or block the editor waiting for a label.
+bool Backend_NVIM::HandleRequest(const Value &sRequest, ULONGLONG nDeadline)
+{
+    const auto &a = sRequest.aItems;
+    if (a.size() != 4 || a[1].nType != 1 || a[2].nType != 2 || a[3].nType != 3)
+        return false;
+    const auto &sMethod = a[2].sString;
+    const auto &aArgs   = a[3].aItems;
+    std::string sReply("\x94\x01", 2);
+    AppendMsgPackInteger(sReply, a[1].nInteger);
+    std::string sResult;
+    if (sMethod == "vimpad_jump_begin")
+    {
+        if (!m_sJump.nToken && !m_bMouseSelecting && !m_sSession.nCaretId && m_sSession.nTimer &&
+            GetFocus() == m_hWindow && IsWindowVisible(m_hWindow) && aArgs.size() == 5 &&
+            std::all_of(aArgs.begin(), aArgs.end(), [](const Value &v) { return v.nType == 1; }) &&
+            (aArgs[0].nInteger == 1 || aArgs[0].nInteger == -1) && aArgs[1].nInteger == m_sSession.nPinnedBuffer &&
+            aArgs[2].nInteger == m_sSession.nSyncedChangedTick && !HostChanged())
+        {
+            const auto nCaret = m_sEditor.Caret();
+            if (aArgs[3].nInteger == m_sEditor.Send(Scintilla::LINEFROMPOSITION, nCaret) + 1 &&
+                aArgs[4].nInteger == nCaret - m_sEditor.LineStart(nCaret))
+            {
+                ClearYank();
+                m_sJump.nRow       = aArgs[3].nInteger;
+                m_sJump.nDirection = static_cast<int>(aArgs[0].nInteger);
+                m_sJump.nRevision  = m_sSession.nHostRevision;
+                m_sJump.nCaret     = nCaret;
+                m_sJump.sView      = EasyMotion::Collect(m_hWindow, m_hCommandBar, m_sJump.nRow, m_sJump.nDirection);
+                m_sJump.sMotion.Begin(m_sJump.sView.aTargets);
+                m_sJump.nToken = ++m_nNextToken;
+                if (!m_sJump.sMotion.Hints().empty() &&
+                    m_sJump.sOverlay.Draw(m_hWindow, m_sJump.sView, m_sJump.sMotion.Hints()))
+                    AppendMsgPackInteger(sResult, m_sJump.nToken);
+                else
+                    ClearJump(false);
+            }
+        }
+        sReply.push_back(static_cast<char>(0xc0));
+    }
+    else if (sMethod == "vimpad_jump_key")
+    {
+        if (m_sJump.nToken && aArgs.size() == 2 && aArgs[0].nType == 1 && aArgs[0].nInteger == m_sJump.nToken)
+        {
+            EasyMotion::Target sTarget{};
+            auto               eResult = EasyMotion::Result::CANCELLED;
+            if (aArgs[1].nType == 2 && JumpValid() && !HostChanged())
+                eResult = m_sJump.sMotion.Key(aArgs[1].sString, sTarget);
+            if (eResult == EasyMotion::Result::PENDING &&
+                m_sJump.sOverlay.Draw(m_hWindow, m_sJump.sView, m_sJump.sMotion.Hints()))
+                AppendMsgPackArrayHeader(sResult, 0);
+            else
+            {
+                ClearJump(false);
+                if (eResult == EasyMotion::Result::SELECTED)
+                {
+                    AppendMsgPackArrayHeader(sResult, 2);
+                    AppendMsgPackInteger(sResult, sTarget.nRow);
+                    AppendMsgPackInteger(sResult, sTarget.nColumn);
+                }
+            }
+        }
+        sReply.push_back(static_cast<char>(0xc0));
+    }
+    else
+        AppendMsgPackString(sReply, "Unsupported VimPad++ request");
+    if (sResult.empty())
+        AppendMsgPackBoolean(sResult, false);
+    sReply += sResult;
+    return RpcPipe::Write(m_sSession.hInput, m_sSession.hProcess, sReply, nDeadline);
 }
 
 bool Backend_NVIM::CallRpcAndWait(const std::string &sMethod, const std::string &sArguments, Value &sResult)
@@ -282,9 +442,53 @@ bool Backend_NVIM::HandleNotification(const Value &sNotification)
 {
     if (sNotification.aItems.size() != 3 || sNotification.aItems[1].nType != 2 || sNotification.aItems[2].nType != 3)
         return false;
-    if (sNotification.aItems[1].sString == "vim_motions_save")
+    const auto &aArgs = sNotification.aItems[2].aItems;
+    if (sNotification.aItems[1].sString == "vimpad_yank")
     {
-        m_sSession.bSavePending = true;
+        if (!m_sYank.bEnabled || aArgs.size() != 7 || aArgs[6].nInteger != m_sYank.nViewEpoch ||
+            !std::all_of(aArgs.begin(), aArgs.end(), [](const Value &sArg) { return sArg.nType == 1; }) ||
+            aArgs[0].nInteger != m_sSession.nPinnedBuffer || aArgs[1].nInteger < 0 || aArgs[2].nInteger < 1 ||
+            aArgs[3].nInteger < aArgs[2].nInteger || aArgs[4].nInteger < 1 || aArgs[4].nInteger > 60000 ||
+            aArgs[5].nInteger < 0 || aArgs[5].nInteger > 0xffffff || m_sJump.nToken || GetFocus() != m_hWindow)
+            return true;
+        ClearYank();
+        m_sYank.nTick    = aArgs[1].nInteger;
+        m_sYank.nFirst   = aArgs[2].nInteger;
+        m_sYank.nLast    = aArgs[3].nInteger;
+        m_sYank.nTimeout = aArgs[4].nInteger;
+        m_sYank.nColor   = static_cast<DWORD>(aArgs[5].nInteger);
+        if (!m_sSession.nStateId)
+            m_sSession.bRefresh = true;
+        return true;
+    }
+    if (sNotification.aItems[1].sString == "vimpad_jump_clear")
+    {
+        if (aArgs.size() == 1 && aArgs[0].nType == 1 && aArgs[0].nInteger == m_nNextToken)
+        {
+            ClearJump(false);
+            // Neovim can answer a state request inside rpcrequest(), before
+            // the mapping applies its destination. Sample again after Lua exits.
+            m_sSession.bRefresh = true;
+        }
+        return true;
+    }
+    if (sNotification.aItems[1].sString == "vim_motions_changed" ||
+        sNotification.aItems[1].sString == "vim_motions_save")
+    {
+        if (aArgs.empty() || aArgs[0].nType != 1 || aArgs[0].nInteger != m_sSession.nPinnedBuffer)
+            return true;
+        if (sNotification.aItems[1].sString == "vim_motions_changed")
+        {
+            ClearJump(true);
+            ClearYank();
+        }
+        if (sNotification.aItems[1].sString == "vim_motions_save")
+        {
+            if (aArgs.size() != 2 || aArgs[1].nType != 1)
+                return false;
+            m_sSession.nSaveTick = aArgs[1].nInteger;
+        }
+        m_sSession.bRefresh = true;
         return true;
     }
     if (sNotification.aItems[1].sString != "redraw")
@@ -337,6 +541,7 @@ std::string Backend_NVIM::BuildStateArguments(bool bAcceptCurrent)
     static constexpr char StateSnapshotLua[] = R"lua(
 local function snapshot(nKnownBuffer, nKnownTick, nKnownEpoch, nKnownSequence, bAcceptCurrent)
   local nBuffer = vim.api.nvim_get_current_buf()
+  if vim.g.vim_motions_buffer then assert(nBuffer == vim.g.vim_motions_buffer, 'Unexpected Neovim buffer') end
   local nTick = vim.api.nvim_buf_get_changedtick(nBuffer)
   local sStore = rawget(_G, '__vim_motions_sync')
   if not sStore then
@@ -358,11 +563,18 @@ local function snapshot(nKnownBuffer, nKnownTick, nKnownEpoch, nKnownSequence, b
                 nFirstSequence = 1, nBytes = 0, nObservedTick = nTick,
                 aChanges = {}, aCheckpoints = {}, bValid = true}
     sStore.sJournal = sJournal
+    local function notify()
+      if vim.g.vim_motions_buffer and not sJournal.bNotified then
+        sJournal.bNotified = true
+        vim.rpcnotify(1, 'vim_motions_changed', nBuffer)
+      end
+    end
     local function record(nChangedTick, nFirst, nLast, aLines)
       if sStore.sJournal ~= sJournal or not sJournal.bValid then return true end
+      notify()
       sJournal.nSequence = sJournal.nSequence + 1
       sJournal.nObservedTick = nChangedTick
-      local nBytes = 64
+      local nBytes = 64 + 16 * #aLines
       for _, sLine in ipairs(aLines) do nBytes = nBytes + #sLine + 1 end
       sJournal.aChanges[sJournal.nSequence] = {sJournal.nSequence, nFirst, nLast, aLines, nBytes}
       sJournal.nBytes = sJournal.nBytes + nBytes
@@ -375,6 +587,7 @@ local function snapshot(nKnownBuffer, nKnownTick, nKnownEpoch, nKnownSequence, b
       end
     end
     local function invalidate()
+      if sStore.sJournal == sJournal then notify() end
       sJournal.bValid = false
       sJournal.aChanges = {}
       sJournal.aCheckpoints = {}
@@ -382,6 +595,11 @@ local function snapshot(nKnownBuffer, nKnownTick, nKnownEpoch, nKnownSequence, b
     assert(vim.api.nvim_buf_attach(nBuffer, false, {
       on_lines = function(_, nBuf, nChangedTick, nFirst, nLast, nNewLast)
         if sStore.sJournal ~= sJournal or not sJournal.bValid then return true end
+        local nBytes = vim.api.nvim_buf_get_offset(nBuf, nNewLast) - vim.api.nvim_buf_get_offset(nBuf, nFirst)
+        if nBytes + 16 * (nNewLast - nFirst) > 4 * 1024 * 1024 then
+          invalidate()
+          return true
+        end
         return record(nChangedTick, nFirst, nLast, vim.api.nvim_buf_get_lines(nBuf, nFirst, nNewLast, true))
       end,
       on_changedtick = function(_, _, nChangedTick)
@@ -391,6 +609,7 @@ local function snapshot(nKnownBuffer, nKnownTick, nKnownEpoch, nKnownSequence, b
       on_detach = invalidate,
     }))
   end
+  sJournal.bNotified = false
   local bCanReplay = nKnownBuffer == nBuffer and nKnownEpoch == sJournal.nEpoch
       and nKnownSequence >= sJournal.nFirstSequence - 1 and nKnownSequence <= sJournal.nSequence
       and sJournal.aCheckpoints[nKnownSequence] == nKnownTick
@@ -412,8 +631,13 @@ local function snapshot(nKnownBuffer, nKnownTick, nKnownEpoch, nKnownSequence, b
       end
     end
   elseif not bAcceptCurrent then
-    nKind = 1
-    aPayload = vim.api.nvim_buf_get_lines(nBuffer, 0, -1, true)
+    local nLines = vim.api.nvim_buf_line_count(nBuffer)
+    if nLines > 32768 or vim.api.nvim_buf_get_offset(nBuffer, nLines) > 1024 * 1024 then
+      nKind, aPayload = 3, {nLines}
+    else
+      nKind = 1
+      aPayload = vim.api.nvim_buf_get_lines(nBuffer, 0, -1, true)
+    end
   end
   for nSequence in pairs(sJournal.aCheckpoints) do
     if nSequence < sJournal.nFirstSequence - 1 then sJournal.aCheckpoints[nSequence] = nil end
@@ -441,6 +665,7 @@ bool Backend_NVIM::RequestNeovimState()
 {
     if (m_sSession.nStateId || m_sSession.nCaretId || m_bMouseSelecting)
         return true;
+    m_sSession.bRefresh       = false;
     m_sSession.nStateRevision = m_sSession.nRevision;
     if (!SendRpc("nvim_exec_lua", BuildStateArguments(), m_sSession.nStateId))
         return false;
@@ -515,7 +740,7 @@ void Backend_NVIM::OnCaretMoved(LRESULT nPosition)
 {
     if (m_bMouseSelecting || m_bSyncSelection || m_sSession.bFailed || m_sSession.bApplyingState ||
         nPosition == m_sSession.nKnownCaret || m_sEditor.Send(Scintilla::GETDOCPOINTER) != m_sSession.nDocument ||
-        GetEditorText() != m_sSession.sText)
+        HostChanged())
         return;
     m_sSession.nKnownCaret = nPosition;
     m_nViewAnchor          = m_sEditor.Send(Scintilla::GETANCHOR);
@@ -542,8 +767,7 @@ void Backend_NVIM::FinishMouseSelection()
 {
     m_bMouseSelecting = false;
     m_bMouseFinishing = false;
-    if (m_sSession.bFailed || m_sEditor.Send(Scintilla::GETDOCPOINTER) != m_sSession.nDocument ||
-        GetEditorText() != m_sSession.sText)
+    if (m_sSession.bFailed || m_sEditor.Send(Scintilla::GETDOCPOINTER) != m_sSession.nDocument || HostChanged())
         return;
     // Rectangular and multiple selections are not representable by this path.
     if (m_sEditor.Send(Scintilla::GETSELECTIONMODE) != 0 || m_sEditor.Send(Scintilla::GETSELECTIONS) != 1)
@@ -558,30 +782,108 @@ void Backend_NVIM::FinishMouseSelection()
 bool Backend_NVIM::SyncNeovim(const std::string &sText, LRESULT nLine, LRESULT nColumn)
 {
     InvalidateSyncedRevision();
+    // Stage raw blocks outside the live buffer. Only the final atomic request
+    // publishes them, so an interrupted upload cannot expose half a document.
+    static constexpr char StageLua[]  = R"lua(
+local sPage, bFirst = ...
+if bFirst then _G.__vimpad_pages = {} end
+table.insert(_G.__vimpad_pages, sPage)
+)lua";
+    static constexpr char CommitLua[] = R"lua(
+local nExpected, sLast = ...
+local nBuffer = vim.api.nvim_get_current_buf()
+if nExpected == -1 then
+  -- Existing installations preserve the old bootstrap and its filename-based
+  -- BufWriteCmd. Replace only the handler for our temporary acwrite buffer.
+  local sName = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(nBuffer), ':t')
+  assert(vim.bo.buftype == 'acwrite' and sName:match('%-vim%-motions%-buffer$'))
+  if not vim.g.vim_motions_buffer then
+    vim.api.nvim_clear_autocmds({event = 'BufWriteCmd', pattern = sName})
+    vim.g.vim_motions_buffer = nBuffer
+  end
+  assert(nBuffer == vim.g.vim_motions_buffer)
+  vim.api.nvim_create_autocmd('BufWriteCmd', {
+    buffer = nBuffer,
+    callback = function()
+      vim.rpcnotify(1, 'vim_motions_save', nBuffer, vim.api.nvim_buf_get_changedtick(nBuffer))
+    end,
+  })
+end
+assert(nBuffer == vim.g.vim_motions_buffer and (nExpected == -1 or nExpected == nBuffer))
+local aPages = _G.__vimpad_pages or {}
+_G.__vimpad_pages = nil
+table.insert(aPages, sLast)
+local aParts, bFirst = {}, true
+if _G.__vim_motions_sync then _G.__vim_motions_sync.sJournal.bValid = false end
+for i, sPage in ipairs(aPages) do
+  local aLines = {}
+  local nStart = 1
+  while true do
+    local nEnd = sPage:find('\n', nStart, true)
+    if not nEnd then break end
+    local sLine = sPage:sub(nStart, nEnd - 1)
+    if #aParts > 0 then
+      table.insert(aParts, sLine)
+      sLine, aParts = table.concat(aParts), {}
+    end
+    table.insert(aLines, sLine)
+    nStart = nEnd + 1
+  end
+  if nStart <= #sPage then table.insert(aParts, sPage:sub(nStart)) end
+  if i == #aPages then table.insert(aLines, table.concat(aParts)) end
+  if #aLines > 0 then
+    if not bFirst and vim.bo.undolevels ~= -1 then vim.cmd('undojoin') end
+    vim.api.nvim_buf_set_lines(nBuffer, bFirst and 0 or -1, -1, true, aLines)
+    bFirst = false
+  end
+end
+)lua";
+    const auto            nRevision   = m_sSession.nHostRevision;
+    std::string           sPage;
+    constexpr size_t      PageSize = 1024 * 1024;
+    sPage.reserve(PageSize);
+    size_t nLines = 0;
+    bool   bFirst = true;
+    for (size_t i = 0; i < sText.size(); ++i)
+    {
+        char ch = sText[i];
+        if (ch == '\r')
+        {
+            if (i + 1 < sText.size() && sText[i + 1] == '\n')
+                ++i;
+            ch = '\n';
+        }
+        sPage += ch;
+        if (ch == '\n')
+            ++nLines;
+        if (sPage.size() == PageSize || nLines == 32768)
+        {
+            std::string sStage;
+            AppendMsgPackArrayHeader(sStage, 2);
+            AppendMsgPackString(sStage, StageLua);
+            AppendMsgPackArrayHeader(sStage, 2);
+            AppendMsgPackString(sStage, sPage);
+            AppendMsgPackBoolean(sStage, bFirst);
+            Value sReply;
+            if (!CallRpcAndWait("nvim_exec_lua", sStage, sReply))
+                return false;
+            bFirst = false;
+            sPage.clear();
+            nLines = 0;
+        }
+    }
+    if (nRevision != m_sSession.nHostRevision || m_sEditor.Send(Scintilla::GETDOCPOINTER) != m_sSession.nDocument)
+        return false;
     std::string sArgs;
     AppendMsgPackArrayHeader(sArgs, 1);
     AppendMsgPackArrayHeader(sArgs, 3);
     AppendMsgPackArrayHeader(sArgs, 2);
-    AppendMsgPackString(sArgs, "nvim_buf_set_lines");
-    AppendMsgPackArrayHeader(sArgs, 5);
-    AppendMsgPackInteger(sArgs, 0);
-    AppendMsgPackInteger(sArgs, 0);
-    AppendMsgPackInteger(sArgs, -1);
-    AppendMsgPackBoolean(sArgs, true);
-    std::string sNormalized = NormalizeLineEndingsToLf(sText);
-    size_t      nLines      = 1;
-    for (char nChar : sNormalized)
-        if (nChar == '\n')
-            ++nLines;
-    if (!AppendMsgPackArrayHeader(sArgs, nLines))
-        return false;
-    size_t nStart = 0;
-    for (size_t nIndex = 0; nIndex <= sNormalized.size(); ++nIndex)
-        if (nIndex == sNormalized.size() || sNormalized[nIndex] == '\n')
-        {
-            AppendMsgPackString(sArgs, sNormalized.substr(nStart, nIndex - nStart));
-            nStart = nIndex + 1;
-        }
+    AppendMsgPackString(sArgs, "nvim_exec_lua");
+    AppendMsgPackArrayHeader(sArgs, 2);
+    AppendMsgPackString(sArgs, CommitLua);
+    AppendMsgPackArrayHeader(sArgs, 2);
+    AppendMsgPackInteger(sArgs, m_sSession.nPinnedBuffer);
+    AppendMsgPackString(sArgs, sPage);
     AppendMsgPackArrayHeader(sArgs, 2);
     AppendMsgPackString(sArgs, "nvim_win_set_cursor");
     AppendMsgPackArrayHeader(sArgs, 2);
@@ -602,6 +904,20 @@ bool Backend_NVIM::SyncNeovim(const std::string &sText, LRESULT nLine, LRESULT n
         sRevision.aItems[2].nType != 1 || sRevision.aItems[2].nInteger <= 0 || sRevision.aItems[4].nType != 1 ||
         sRevision.aItems[4].nInteger < 0 || sRevision.aItems[5].nType != 1 || sRevision.aItems[5].nInteger != 0)
         return false;
+    if (m_sSession.nPinnedBuffer != -1 && m_sSession.nPinnedBuffer != sRevision.aItems[0].nInteger)
+        return false;
+    m_sSession.nPinnedBuffer    = sRevision.aItems[0].nInteger;
+    m_sSession.nAppliedRevision = nRevision;
+    m_sSession.bVerifyText      = false;
+    const auto nBreak           = sText.find_first_of("\r\n");
+    const auto nEol             = m_sEditor.Send(Scintilla::GETEOLMODE);
+    m_sSession.sEol = nBreak == std::string::npos ? (nEol == Scintilla::EOL_CRLF ? "\r\n"
+                                                     : nEol == Scintilla::EOL_CR ? "\r"
+                                                                                 : "\n")
+                                                  : sText.substr(nBreak, sText.compare(nBreak, 2, "\r\n") == 0 ? 2 : 1);
+    m_sSession.aBlocks.clear();
+    m_sSession.nLength = 0;
+    ReplaceMirror(0, 0, sText, 0, sText.size());
     m_sSession.nSyncedBuffer      = sRevision.aItems[0].nInteger;
     m_sSession.nSyncedChangedTick = sRevision.aItems[1].nInteger;
     m_sSession.nSyncedEpoch       = sRevision.aItems[2].nInteger;
@@ -623,31 +939,75 @@ bool Backend_NVIM::ContainsNoNulBytes(const std::string &sText)
             return false;
     return true;
 }
-std::string Backend_NVIM::NormalizeLineEndingsToLf(const std::string &sText)
+void Backend_NVIM::OnModified()
 {
-    std::string sResult;
-    for (size_t nIndex = 0; nIndex < sText.size(); ++nIndex)
+    if (!m_sSession.bApplyingState)
     {
-        if (sText[nIndex] == '\r')
-        {
-            sResult += '\n';
-            if (nIndex + 1 < sText.size() && sText[nIndex + 1] == '\n')
-                ++nIndex;
-        }
-        else
-            sResult += sText[nIndex];
+        ClearYank();
+        ++m_sSession.nHostRevision;
     }
-    return sResult;
 }
-std::string Backend_NVIM::DocumentLineEnding()
+
+bool Backend_NVIM::HostChanged()
 {
-    LRESULT nEol = m_sEditor.Send(Scintilla::GETEOLMODE);
-    if (m_sSession.sText.find('\n') != std::string::npos)
-        nEol = m_sSession.sText.find("\r\n") != std::string::npos ? Scintilla::EOL_CRLF : Scintilla::EOL_LF;
-    else if (m_sSession.sText.find('\r') != std::string::npos)
-        nEol = Scintilla::EOL_CR;
-    return nEol == Scintilla::EOL_CRLF ? "\r\n" : nEol == Scintilla::EOL_CR ? "\r" : "\n";
+    if (m_sEditor.Send(Scintilla::GETDOCPOINTER) != m_sSession.nDocument ||
+        static_cast<size_t>(m_sEditor.DocumentLength()) != m_sSession.nLength)
+        return true;
+    // The standalone DLL has no Notepad++ notification source. Recheck after
+    // view transitions and whenever insert/delete notifications may be masked.
+    const bool bTracking = m_pSaveHandler && (m_sEditor.Send(Scintilla::GETMODEVENTMASK) & 3) == 3;
+    if (bTracking && !m_sSession.bVerifyText && m_sSession.nHostRevision == m_sSession.nAppliedRevision)
+        return false;
+    size_t nOffset = 0;
+    for (const auto &sBlock : m_sSession.aBlocks)
+    {
+        const auto *pData =
+            reinterpret_cast<const char *>(m_sEditor.Send(Scintilla::GETRANGEPOINTER, nOffset, sBlock.size()));
+        if (!pData || std::memcmp(pData, sBlock.data(), sBlock.size()))
+            return true;
+        nOffset += sBlock.size();
+    }
+    m_sSession.bVerifyText      = !bTracking;
+    m_sSession.nAppliedRevision = m_sSession.nHostRevision;
+    return false;
 }
+
+// Rebuild just the boundary blocks and the inserted range. Moving later
+// string descriptors avoids shifting the entire tail on each inserted byte.
+void Backend_NVIM::ReplaceMirror(size_t nStart, size_t nEnd, const std::string &sText, size_t nOffset, size_t nLength)
+{
+    auto  &aBlocks = m_sSession.aBlocks;
+    size_t nFirst = 0, nBase = 0;
+    while (nFirst < aBlocks.size() && nBase + aBlocks[nFirst].size() < nStart)
+        nBase += aBlocks[nFirst++].size();
+    size_t nLast = nFirst, nLimit = nBase;
+    while (nLast < aBlocks.size() && nLimit <= nEnd)
+        nLimit += aBlocks[nLast++].size();
+    constexpr size_t         BlockSize = 65536;
+    std::vector<std::string> aNew;
+    auto                     append = [&](const char *pData, size_t nBytes)
+    {
+        while (nBytes)
+        {
+            if (aNew.empty() || aNew.back().size() == BlockSize)
+                aNew.emplace_back();
+            const auto nTake = std::min(nBytes, BlockSize - aNew.back().size());
+            aNew.back().append(pData, nTake);
+            pData += nTake;
+            nBytes -= nTake;
+        }
+    };
+    if (nStart > nBase)
+        append(aBlocks[nFirst].data(), nStart - nBase);
+    append(sText.data() + nOffset, nLength);
+    if (nLimit > nEnd)
+        append(aBlocks[nLast - 1].data() + aBlocks[nLast - 1].size() - (nLimit - nEnd), nLimit - nEnd);
+    auto it = aBlocks.erase(aBlocks.begin() + nFirst, aBlocks.begin() + nLast);
+    aBlocks.insert(it, std::make_move_iterator(aNew.begin()), std::make_move_iterator(aNew.end()));
+    m_sSession.nLength = m_sSession.nLength - (nEnd - nStart) + nLength;
+}
+
+std::string Backend_NVIM::DocumentLineEnding() { return m_sSession.sEol; }
 std::string Backend_NVIM::RestoreDocumentLineEndings(const std::string &sText)
 {
     const std::string sEol = DocumentLineEnding();
@@ -670,18 +1030,23 @@ void Backend_NVIM::InvalidateSyncedRevision()
 }
 bool Backend_NVIM::ApplyTextReplacement(size_t nStart, size_t nEnd, const std::string &sText)
 {
-    if (nStart > nEnd || nEnd > m_sSession.sText.size())
+    if (nStart > nEnd || nEnd > m_sSession.nLength)
         return false;
     // Limit the comparison to the supplied replacement range, including on the
     // full-snapshot recovery path. Small line updates never scan the whole file.
-    size_t nPrefix = 0;
-    while (nStart < nEnd && nPrefix < sText.size() && m_sSession.sText[nStart] == sText[nPrefix])
+    const auto *pRange =
+        reinterpret_cast<const char *>(m_sEditor.Send(Scintilla::GETRANGEPOINTER, nStart, nEnd - nStart));
+    if (nEnd != nStart && !pRange)
+        return false;
+    const size_t nBase   = nStart;
+    size_t       nPrefix = 0;
+    while (nStart < nEnd && nPrefix < sText.size() && pRange[nStart - nBase] == sText[nPrefix])
     {
         ++nStart;
         ++nPrefix;
     }
     size_t nNewEnd = sText.size();
-    while (nEnd > nStart && nNewEnd > nPrefix && m_sSession.sText[nEnd - 1] == sText[nNewEnd - 1])
+    while (nEnd > nStart && nNewEnd > nPrefix && pRange[nEnd - nBase - 1] == sText[nNewEnd - 1])
     {
         --nEnd;
         --nNewEnd;
@@ -695,7 +1060,7 @@ bool Backend_NVIM::ApplyTextReplacement(size_t nStart, size_t nEnd, const std::s
         m_sEditor.Send(Scintilla::REPLACETARGET, nNewLength, reinterpret_cast<LPARAM>(sText.data() + nPrefix));
     if (nReplaced != static_cast<LRESULT>(nNewLength))
         return false;
-    m_sSession.sText.replace(nStart, nEnd - nStart, sText.data() + nPrefix, nNewLength);
+    ReplaceMirror(nStart, nEnd, sText, nPrefix, nNewLength);
     return true;
 }
 bool Backend_NVIM::StartNeovimProcess()
@@ -742,7 +1107,10 @@ bool Backend_NVIM::StartNeovimProcess()
     sStartup.hStdOutput = hChildOutput;
     sStartup.hStdError  = GetStdHandle(STD_ERROR_HANDLE);
     PROCESS_INFORMATION sProcess{};
-    std::wstring sCommand = L"\"" + sPath + L"\" --embed -u \"" + sNeovimDir + L"\\vim-motions-init.lua\" -i NONE -n";
+    std::wstring        sCommand =
+        L"\"" + sPath +
+        L"\" --embed --cmd \"lua vim.opt.runtimepath:prepend(vim.fn.fnamemodify(vim.v.progpath, ':h:h'))\" -u \"" +
+        sNeovimDir + L"\\vim-motions-init.lua\" -i NONE -n";
 
     BOOL bStarted = CreateProcessW(
         sPath.c_str(), sCommand.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &sStartup,
@@ -765,6 +1133,57 @@ void Backend_NVIM::StopAndReportError(const wchar_t *pMessage)
     StopNeovimProcess();
     MessageBoxW(m_hWindow, pMessage, L"Neovim prototype", MB_OK | MB_ICONERROR);
 }
+Backend_NVIM::SyncResult Backend_NVIM::ReadSnapshot(int64_t nTick, int64_t nLines, std::string &sText)
+{
+    static constexpr char PageLua[] = R"lua(
+local nBuffer, nTick, nLines, nRow, nColumn = ...
+local api = vim.api
+if api.nvim_get_current_buf() ~= nBuffer or api.nvim_buf_get_changedtick(nBuffer) ~= nTick then return false end
+local nStart = api.nvim_buf_get_offset(nBuffer, nRow)
+local nLimit = 1024 * 1024
+local nLow, nHigh = nRow, math.min(nRow + 32768, nLines)
+while nLow < nHigh do
+  local nMid = math.ceil((nLow + nHigh) / 2)
+  if api.nvim_buf_get_offset(nBuffer, nMid) - nStart <= nLimit then nLow = nMid
+  else nHigh = nMid - 1 end
+end
+if nLow == nRow then
+  local nEnd = nColumn + nLimit
+  local bLast = api.nvim_buf_get_offset(nBuffer, nRow + 1) - nStart <= nEnd + 1
+  local sPart = api.nvim_buf_get_text(nBuffer, nRow, nColumn, nRow, bLast and -1 or nEnd, {})[1]
+  return {bLast and nRow+1 or nRow, bLast and 0 or nEnd, sPart}
+end
+return {nLow, 0, table.concat(api.nvim_buf_get_lines(nBuffer, nRow, nLow, true), '\n')}
+)lua";
+    int64_t               nRow = 0, nColumn = 0;
+    while (nRow < nLines)
+    {
+        std::string sArgs;
+        AppendMsgPackArrayHeader(sArgs, 2);
+        AppendMsgPackString(sArgs, PageLua);
+        AppendMsgPackArrayHeader(sArgs, 5);
+        for (auto nValue : {m_sSession.nPinnedBuffer, nTick, nLines, nRow, nColumn})
+            AppendMsgPackInteger(sArgs, nValue);
+        Value sPage;
+        if (!CallRpcAndWait("nvim_exec_lua", sArgs, sPage))
+            return SyncResult::FAILED;
+        if (sPage.nType == 4)
+            return SyncResult::RESYNC;
+        const auto &a = sPage.aItems;
+        if (sPage.nType != 3 || a.size() != 3 || a[0].nType != 1 || a[1].nType != 1 || a[2].nType != 2)
+            return SyncResult::FAILED;
+        const auto nNext = a[0].nInteger, nOffset = a[1].nInteger;
+        if (nNext < nRow || nNext > nLines || (nNext == nRow ? nOffset <= nColumn : nOffset != 0))
+            return SyncResult::FAILED;
+        sText += RestoreDocumentLineEndings(a[2].sString);
+        if (nNext > nRow && nNext < nLines)
+            sText += m_sSession.sEol;
+        nRow    = nNext;
+        nColumn = nOffset;
+    }
+    return SyncResult::APPLIED;
+}
+
 Backend_NVIM::SyncResult Backend_NVIM::SyncDocument(const Value &sResult)
 {
     // ScopedTimer sTimer("Apply state to Scintilla");
@@ -782,20 +1201,21 @@ Backend_NVIM::SyncResult Backend_NVIM::SyncDocument(const Value &sResult)
     const Value  &sPayload      = sResult.aItems[6];
     const Value  &sCursor       = sResult.aItems[7];
     const Value  &sModeState    = sResult.aItems[8];
-    if (nBuffer <= 0 || nChangedTick < 0 || nEpoch <= 0 || nSequence < 0 || nKind < 0 || nKind > 2 ||
-        (nKind == 0 ? sPayload.nType != 0 : sPayload.nType != 3) || sCursor.nType != 3 || sCursor.aItems.size() != 2 ||
-        sCursor.aItems[0].nType != 1 || sCursor.aItems[0].nInteger < 1 || sCursor.aItems[1].nType != 1 ||
-        sCursor.aItems[1].nInteger < 0 || sModeState.nType != 3 || sModeState.aItems.size() != 3 ||
-        sModeState.aItems[0].nType != 2 || sModeState.aItems[0].sString.empty() || sModeState.aItems[1].nType != 3 ||
-        sModeState.aItems[1].aItems.size() != 4 || sModeState.aItems[1].aItems[1].nType != 1 ||
-        sModeState.aItems[1].aItems[2].nType != 1 || sModeState.aItems[2].nType != 2)
+    if (nBuffer != m_sSession.nPinnedBuffer || nBuffer <= 0 || nChangedTick < 0 || nEpoch <= 0 || nSequence < 0 ||
+        nKind < 0 || nKind > 3 || (nKind == 0 ? sPayload.nType != 0 : sPayload.nType != 3) || sCursor.nType != 3 ||
+        sCursor.aItems.size() != 2 || sCursor.aItems[0].nType != 1 || sCursor.aItems[0].nInteger < 1 ||
+        sCursor.aItems[1].nType != 1 || sCursor.aItems[1].nInteger < 0 || sModeState.nType != 3 ||
+        sModeState.aItems.size() != 3 || sModeState.aItems[0].nType != 2 || sModeState.aItems[0].sString.empty() ||
+        sModeState.aItems[1].nType != 3 || sModeState.aItems[1].aItems.size() != 4 ||
+        sModeState.aItems[1].aItems[1].nType != 1 || sModeState.aItems[1].aItems[2].nType != 1 ||
+        sModeState.aItems[2].nType != 2)
         return SyncResult::FAILED;
-    if (nKind != 1 && (nBuffer != m_sSession.nSyncedBuffer || nEpoch != m_sSession.nSyncedEpoch ||
-                       nBaseSequence != m_sSession.nSyncedSequence || nSequence < nBaseSequence ||
-                       (nKind == 0 && (nSequence != nBaseSequence || nChangedTick != m_sSession.nSyncedChangedTick))))
+    if (nKind != 1 && nKind != 3 &&
+        (nBuffer != m_sSession.nSyncedBuffer || nEpoch != m_sSession.nSyncedEpoch ||
+         nBaseSequence != m_sSession.nSyncedSequence || nSequence < nBaseSequence ||
+         (nKind == 0 && (nSequence != nBaseSequence || nChangedTick != m_sSession.nSyncedChangedTick))))
         return SyncResult::RESYNC;
-    const bool bDocumentChanged =
-        m_sEditor.Send(Scintilla::GETDOCPOINTER) != m_sSession.nDocument || GetEditorText() != m_sSession.sText;
+    const bool bDocumentChanged = m_sEditor.Send(Scintilla::GETDOCPOINTER) != m_sSession.nDocument || HostChanged();
     if (bDocumentChanged)
         return SyncResult::SKIPPED;
     std::vector<NeovimLineUpdate> aUpdates;
@@ -839,7 +1259,20 @@ Backend_NVIM::SyncResult Backend_NVIM::SyncDocument(const Value &sResult)
         explicit StateUpdateGuard(bool &bFlag) : bApplying(bFlag) { bApplying = true; }
         ~StateUpdateGuard() { bApplying = false; }
     } sGuard(m_sSession.bApplyingState);
-    if (nKind == 1)
+    if (nKind == 3)
+    {
+        if (sPayload.aItems.size() != 1 || sPayload.aItems[0].nType != 1 || sPayload.aItems[0].nInteger < 1)
+            return SyncResult::FAILED;
+        std::string sText;
+        const auto  eResult = ReadSnapshot(nChangedTick, sPayload.aItems[0].nInteger, sText);
+        if (eResult != SyncResult::APPLIED)
+            return eResult;
+        if (HostChanged())
+            return SyncResult::SKIPPED;
+        if (!ApplyTextReplacement(0, m_sSession.nLength, sText))
+            return SyncResult::FAILED;
+    }
+    else if (nKind == 1)
     {
         std::string sText;
         for (size_t nIndex = 0; nIndex < sPayload.aItems.size(); ++nIndex)
@@ -851,7 +1284,7 @@ Backend_NVIM::SyncResult Backend_NVIM::SyncDocument(const Value &sResult)
             sText += sPayload.aItems[nIndex].sString;
         }
         const std::string sNewText = RestoreDocumentLineEndings(sText);
-        if (sPayload.aItems.empty() || !ApplyTextReplacement(0, m_sSession.sText.size(), sNewText))
+        if (sPayload.aItems.empty() || !ApplyTextReplacement(0, m_sSession.nLength, sNewText))
             return SyncResult::FAILED;
     }
     else if (nKind == 2)
@@ -860,7 +1293,7 @@ Backend_NVIM::SyncResult Backend_NVIM::SyncDocument(const Value &sResult)
         for (const auto &sUpdate : aUpdates)
         {
             const size_t nLineCount = static_cast<size_t>(m_sEditor.Send(Scintilla::GETLINECOUNT));
-            const size_t nLength    = m_sSession.sText.size();
+            const size_t nLength    = m_sSession.nLength;
             const size_t nStart =
                 sUpdate.nFirstLine == nLineCount
                     ? nLength
@@ -1030,6 +1463,13 @@ bool Backend_NVIM::PollResponses()
                 return false;
             continue;
         }
+        // A blocking page fetch needs exclusive ownership of the response pipe.
+        const auto &aState = sResponse.aItems[3].aItems;
+        if (m_sSession.nModeId && aState.size() == 9 && aState[5].nInteger == 3)
+        {
+            m_sSession.bRefresh = true;
+            continue;
+        }
         const auto eResult = SyncDocument(sResponse.aItems[3]);
         if (eResult == SyncResult::FAILED)
             return false;
@@ -1040,15 +1480,44 @@ bool Backend_NVIM::PollResponses()
                 return false;
             continue;
         }
-        if (m_sSession.bSavePending && !m_sSession.nCaretId && m_sSession.aPendingKeys.empty())
-        {
-            m_sSession.bSavePending = false;
-            if (m_pSaveHandler && m_sEditor.Send(Scintilla::GETDOCPOINTER) == m_sSession.nDocument &&
-                GetEditorText() == m_sSession.sText)
-                m_pSaveHandler(m_hWindow);
-        }
+        if (eResult == SyncResult::SKIPPED)
+            ClearYank();
+        else if (m_sYank.nTick >= 0)
+            ShowYank();
+        if (!FinishSave(eResult == SyncResult::APPLIED))
+            return false;
     }
-    return true;
+    return !m_sSession.bRefresh || RequestNeovimState();
+}
+
+bool Backend_NVIM::FinishSave(bool bApplied)
+{
+    if (m_sSession.nSaveTick < 0 || m_sSession.bSaving)
+        return true;
+    const auto nTick     = std::exchange(m_sSession.nSaveTick, -1);
+    const auto nRevision = m_sSession.nHostRevision;
+    m_sSession.bSaving   = true;
+    const bool bSaved    = bApplied && nTick == m_sSession.nSyncedChangedTick && m_pSaveHandler && !HostChanged() &&
+                           m_pSaveHandler(m_hWindow) && m_hWindow && !HostChanged() &&
+                           nRevision == m_sSession.nHostRevision;
+    m_sSession.bSaving   = false;
+    static constexpr char SaveResultLua[] = R"lua(
+local nBuffer, nTick, bSaved = ...
+if bSaved and vim.api.nvim_buf_get_changedtick(nBuffer) == nTick then
+  vim.bo[nBuffer].modified = false
+elseif not bSaved then
+  vim.api.nvim_err_writeln('VimPad++ could not confirm the requested save')
+end
+)lua";
+    std::string           sArgs;
+    AppendMsgPackArrayHeader(sArgs, 2);
+    AppendMsgPackString(sArgs, SaveResultLua);
+    AppendMsgPackArrayHeader(sArgs, 3);
+    AppendMsgPackInteger(sArgs, m_sSession.nPinnedBuffer);
+    AppendMsgPackInteger(sArgs, nTick);
+    AppendMsgPackBoolean(sArgs, bSaved);
+    unsigned nUnused = 0;
+    return SendRpc("nvim_exec_lua", sArgs, nUnused, true);
 }
 bool Backend_NVIM::PassesKeyToHost(WPARAM nKey) const
 {
@@ -1123,6 +1592,7 @@ bool Backend_NVIM::LoadPluginConfig()
     // Evaluate a separate returned table; no plugin settings are put in init.lua.
     static constexpr char PluginConfigLua[] = R"lua(
 local sPath = ...
+local bYank = false
 local bOk, aResult = xpcall(function()
   local _, sStatError, nStatError = vim.uv.fs_stat(sPath)
   if nStatError == 'ENOENT' then return {} end
@@ -1130,7 +1600,37 @@ local bOk, aResult = xpcall(function()
   local tConfig = dofile(sPath)
   if type(tConfig) ~= 'table' then error('vimpad.lua must return a table') end
   for sName in pairs(tConfig) do
-    if sName ~= 'passthrough_keys' then error('Unknown setting: ' .. tostring(sName)) end
+    if sName ~= 'passthrough_keys' and sName ~= 'yank_highlight' then error('Unknown setting: ' .. tostring(sName)) end
+  end
+  local tYank = tConfig.yank_highlight
+  if tYank == true then tYank = {} end
+  if tYank ~= nil and tYank ~= false then
+    if type(tYank) ~= 'table' then error('yank_highlight must be a boolean or table') end
+    for sName in pairs(tYank) do
+      if sName ~= 'timeout_ms' and sName ~= 'color' then error('Unknown yank_highlight setting: ' .. tostring(sName)) end
+    end
+    local nTimeout = tYank.timeout_ms
+    if nTimeout == nil then nTimeout = 150 end
+    if type(nTimeout) ~= 'number' or nTimeout % 1 ~= 0 or nTimeout < 1 or nTimeout > 60000 then
+      error('yank_highlight.timeout_ms must be an integer from 1 to 60000')
+    end
+    local sColor = tYank.color
+    if sColor == nil then sColor = '#FFD166' end
+    if type(sColor) ~= 'string' or not sColor:match('^#%x%x%x%x%x%x$') then
+      error('yank_highlight.color must be #RRGGBB')
+    end
+    local nColor = tonumber(sColor:sub(2), 16)
+    bYank = true
+    vim.api.nvim_create_autocmd('TextYankPost', {
+      buffer = 0,
+      callback = function(tEvent)
+        if vim.v.event.operator ~= 'y' or vim.v.event.regtype == '' or vim.fn.reg_executing() ~= '' then return end
+        local nFirst = vim.api.nvim_buf_get_mark(tEvent.buf, '[')[1]
+        local nLast = vim.api.nvim_buf_get_mark(tEvent.buf, ']')[1]
+        vim.rpcnotify(1, 'vimpad_yank', tEvent.buf, vim.api.nvim_buf_get_changedtick(tEvent.buf),
+                      nFirst, nLast, nTimeout, nColor, vim.g.vimpad_view_epoch or 0)
+      end,
+    })
   end
   local aKeys = tConfig.passthrough_keys
   if aKeys == nil then return {} end
@@ -1147,7 +1647,7 @@ local bOk, aResult = xpcall(function()
   end
   return aKeys
 end, debug.traceback)
-return {bOk and '' or tostring(aResult), bOk and aResult or {}}
+return {bOk and '' or tostring(aResult), bOk and aResult or {}, bOk and bYank}
 )lua";
     std::string           sArgs;
     AppendMsgPackArrayHeader(sArgs, 2);
@@ -1155,8 +1655,8 @@ return {bOk and '' or tostring(aResult), bOk and aResult or {}}
     AppendMsgPackArrayHeader(sArgs, 1);
     AppendMsgPackString(sArgs, m_sPluginConfigPath);
     Value sConfig;
-    if (!CallRpcAndWait("nvim_exec_lua", sArgs, sConfig) || sConfig.nType != 3 || sConfig.aItems.size() != 2 ||
-        sConfig.aItems[0].nType != 2 || sConfig.aItems[1].nType != 3)
+    if (!CallRpcAndWait("nvim_exec_lua", sArgs, sConfig) || sConfig.nType != 3 || sConfig.aItems.size() != 3 ||
+        sConfig.aItems[0].nType != 2 || sConfig.aItems[1].nType != 3 || sConfig.aItems[2].nType != 4)
     {
         StopAndReportError(L"Could not read config\\vimpad.lua.");
         return false;
@@ -1182,12 +1682,39 @@ return {bOk and '' or tostring(aResult), bOk and aResult or {}}
         StopAndReportError((L"VimPad++ configuration failed (config\\vimpad.lua):\n\n" + sDetail).c_str());
         return false;
     }
+    m_sYank.bEnabled   = sConfig.aItems[2].nInteger != 0;
     m_aPassThroughKeys = std::move(aKeys);
     return true;
 }
 
 BOOL Backend_NVIM::bHandle_input(HWND hWindow, UINT nMessage, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR)
 {
+    if (m_sYank.nExpires || m_sYank.nTick >= 0)
+    {
+        if (nMessage == WM_KILLFOCUS || nMessage == WM_SIZE || nMessage == WM_MOUSEWHEEL || nMessage == WM_HSCROLL ||
+            nMessage == WM_VSCROLL || nMessage == Scintilla::SETDOCPOINTER ||
+            (m_sYank.nExpires && nMessage == WM_TIMER && wParam == m_sSession.nTimer &&
+             (GetTickCount64() >= m_sYank.nExpires || GetFocus() != hWindow || YankArea() != m_sYank.sArea)))
+            ClearYank();
+    }
+    if (m_sJump.nToken)
+    {
+        if (nMessage == WM_LBUTTONDOWN)
+        {
+            ClearJump(true);
+            m_bMouseCancelled = true;
+            return TRUE;
+        }
+        // Always validate on a key. While idle, limit viewport rescans to
+        // changes that can escape direct events, e.g. a fold in another view.
+        const bool bCheck =
+            nMessage == WM_TIMER && wParam == m_sSession.nTimer && GetTickCount64() >= m_sJump.nNextCheck;
+        if (bCheck)
+            m_sJump.nNextCheck = GetTickCount64() + 100;
+        if (nMessage == WM_KILLFOCUS || nMessage == WM_SIZE || nMessage == WM_MOUSEWHEEL || nMessage == WM_HSCROLL ||
+            nMessage == WM_VSCROLL || nMessage == Scintilla::SETDOCPOINTER || (bCheck && !JumpValid()))
+            ClearJump(true);
+    }
     if (nMessage == WM_LBUTTONDOWN && !(wParam & MK_CONTROL) && !(GetKeyState(VK_MENU) & 0x8000) && !m_sSession.bFailed)
     {
         // Drain pre-gesture edits before Scintilla chooses positions in the text.
@@ -1216,6 +1743,8 @@ BOOL Backend_NVIM::bHandle_input(HWND hWindow, UINT nMessage, WPARAM wParam, LPA
             FinishMouseSelection();
         return TRUE;
     }
+    if (nMessage == Scintilla::SETMODEVENTMASK)
+        m_sSession.bVerifyText = true;
     if (nMessage == WM_KILLFOCUS)
         m_bPassThroughKey = false;
     if (nMessage == WM_KEYDOWN || nMessage == WM_SYSKEYDOWN)
@@ -1247,7 +1776,7 @@ BOOL Backend_NVIM::bHandle_input(HWND hWindow, UINT nMessage, WPARAM wParam, LPA
         PostMessageW(hWindow, CaretVisibilityMessage, 0, 0);
     if (nMessage == WM_TIMER && wParam == m_sSession.nTimer && m_sSession.nTimer)
     {
-        if (!PollResponses())
+        if (!m_sSession.bSaving && !PollResponses())
             StopAndReportError(L"Neovim communication failed.");
         return TRUE;
     }
@@ -1377,30 +1906,41 @@ BOOL Backend_NVIM::bHandle_input(HWND hWindow, UINT nMessage, WPARAM wParam, LPA
             }
             sKey.assign(aUtf8, nBytes);
         }
-        const bool bDocumentChanged =
-            m_sEditor.Send(Scintilla::GETDOCPOINTER) != m_sSession.nDocument || GetEditorText() != m_sSession.sText;
+        const bool bDocumentChanged = m_sEditor.Send(Scintilla::GETDOCPOINTER) != m_sSession.nDocument || HostChanged();
         if (bDocumentChanged)
         {
+            // Drain outstanding replies before the blocking host upload. Keep
+            // queued input for replay against the authoritative host revision.
+            auto aPending   = std::exchange(m_sSession.aPendingKeys, {});
+            bool bCancelled = false;
+            if (!PrepareMouseSelection(bCancelled))
+                return TRUE;
             std::string sText = GetEditorText();
             if (!ContainsNoNulBytes(sText))
             {
-                StopAndReportError(
-                    L"The Neovim prototype supports ASCII text with LF line "
-                    L"endings only.");
+                StopAndReportError(L"VimPad++ cannot synchronize NUL bytes.");
                 return TRUE;
             }
             LRESULT nPosition = m_sEditor.Caret();
             LRESULT nLine     = m_sEditor.Send(Scintilla::LINEFROMPOSITION, nPosition);
             LRESULT nColumn   = nPosition - m_sEditor.LineStart(nPosition);
-            if (m_sSession.nStateId || !SyncNeovim(sText, nLine, nColumn))
+            if (!SyncNeovim(sText, nLine, nColumn))
             {
                 StopAndReportError(L"Could not synchronize the document with Neovim.");
                 return TRUE;
             }
-            m_sSession.sText       = sText;
+
+            for (const auto &sPending : aPending)
+                if (!SendKey(sPending))
+                {
+                    StopAndReportError(L"Could not replay pending input.");
+                    return TRUE;
+                }
             m_sSession.nDocument   = m_sEditor.Send(Scintilla::GETDOCPOINTER);
             m_sSession.nKnownCaret = nPosition;
         }
+        if (sKey == "<Esc>")
+            ClearJump(false);
         ++m_sSession.nRevision;
         if (m_sSession.nCaretId)
         {
@@ -1430,15 +1970,13 @@ BOOL Backend_NVIM::bHandle_input(HWND hWindow, UINT nMessage, WPARAM wParam, LPA
 }
 BOOL Backend_NVIM::Install()
 {
-    m_nOriginalCaretStyle  = m_sEditor.Send(Scintilla::GETCARETSTYLE);
-    m_nOriginalCaretPeriod = m_sEditor.Send(Scintilla::GETCARETPERIOD);
-    m_sSession.nDocument   = m_sEditor.Send(Scintilla::GETDOCPOINTER);
-    m_sSession.sText       = GetEditorText();
-    if (!ContainsNoNulBytes(m_sSession.sText))
+    m_nOriginalCaretStyle   = m_sEditor.Send(Scintilla::GETCARETSTYLE);
+    m_nOriginalCaretPeriod  = m_sEditor.Send(Scintilla::GETCARETPERIOD);
+    m_sSession.nDocument    = m_sEditor.Send(Scintilla::GETDOCPOINTER);
+    const std::string sText = GetEditorText();
+    if (!ContainsNoNulBytes(sText))
     {
-        StopAndReportError(
-            L"The Neovim prototype does not support NUL bytes "
-            L"only.");
+        StopAndReportError(L"VimPad++ cannot synchronize NUL bytes.");
         SetLastError(ERROR_NOT_SUPPORTED);
         return FALSE;
     }
@@ -1492,7 +2030,7 @@ BOOL Backend_NVIM::Install()
     m_nViewAnchor          = m_sEditor.Send(Scintilla::GETANCHOR);
     LRESULT nLine          = m_sEditor.Send(Scintilla::LINEFROMPOSITION, nPosition);
     LRESULT nColumn        = nPosition - m_sEditor.LineStart(nPosition);
-    if (!SyncNeovim(m_sSession.sText, nLine, nColumn))
+    if (!SyncNeovim(sText, nLine, nColumn))
     {
         StopAndReportError(L"Neovim initialization failed or timed out.");
         SetLastError(ERROR_INVALID_DATA);
@@ -1519,6 +2057,8 @@ BOOL Backend_NVIM::Uninstall()
 
 void Backend_NVIM::SuspendView()
 {
+    ClearYank();
+    ClearJump(true);
     if (!m_hWindow)
         return;
     if (m_sSession.nTimer)
@@ -1543,6 +2083,7 @@ void Backend_NVIM::SuspendView()
 
 bool Backend_NVIM::ResumeView(HWND hWindow)
 {
+    m_sSession.bVerifyText = true;
     m_hWindow              = hWindow;
     m_sEditor              = EditorText(hWindow);
     m_nOriginalCaretStyle  = m_sEditor.Send(Scintilla::GETCARETSTYLE);
@@ -1551,6 +2092,18 @@ bool Backend_NVIM::ResumeView(HWND hWindow)
         return true;
     if (!CreateCommandBar())
         return false;
+    // Ignore yanks left in the pipe by the previous view, even when the
+    // document and changedtick still match. Do not wait on a pending motion.
+    if (m_sYank.bEnabled)
+    {
+        std::string sArgs;
+        AppendMsgPackArrayHeader(sArgs, 2);
+        AppendMsgPackString(sArgs, "vimpad_view_epoch");
+        AppendMsgPackInteger(sArgs, ++m_sYank.nViewEpoch);
+        unsigned nUnused = 0;
+        if (!SendRpc("nvim_set_var", sArgs, nUnused, true))
+            return false;
+    }
     const bool bInsert = m_sSession.eMode == Mode::Insert || m_sSession.eMode == Mode::Replace;
     (void)m_sEditor.Send(Scintilla::SETCARETSTYLE, bInsert ? Scintilla::CARETSTYLE_LINE : Scintilla::CARETSTYLE_BLOCK);
     (void)m_sEditor.Send(Scintilla::SETCARETPERIOD, bInsert ? m_nOriginalCaretPeriod : 0);
