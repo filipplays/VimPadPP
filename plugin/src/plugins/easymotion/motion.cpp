@@ -5,7 +5,7 @@ namespace EasyMotion
 {
 void Motion::Begin(const std::vector<Target> &aTargets)
 {
-    constexpr std::string_view Keys = "hklyuiopnm,qwertzxcvbasdgjf;";
+    constexpr std::string_view Keys = "hklyuiopnmqwertzxcvbasdgjf";
     Clear();
     // Expand the last shortest labels first, keeping nearby jumps short.
     std::deque<std::string> aLevel;
