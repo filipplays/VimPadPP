@@ -844,7 +844,7 @@ if bFirst then _G.__vimpad_pages = {} end
 table.insert(_G.__vimpad_pages, sPage)
 )lua";
     static constexpr char CommitLua[] = R"lua(
-local nExpected, sLast = ...
+local nExpected, sLast, bModified = ...
 local nBuffer = vim.api.nvim_get_current_buf()
 if nExpected == -1 then
   -- Existing installations preserve the old bootstrap and its filename-based
@@ -867,29 +867,44 @@ assert(nBuffer == vim.g.vim_motions_buffer and (nExpected == -1 or nExpected == 
 local aPages = _G.__vimpad_pages or {}
 _G.__vimpad_pages = nil
 table.insert(aPages, sLast)
-local aParts, bFirst = {}, true
-if _G.__vim_motions_sync then _G.__vim_motions_sync.sJournal.bValid = false end
-for i, sPage in ipairs(aPages) do
-  local aLines = {}
-  local nStart = 1
-  while true do
-    local nEnd = sPage:find('\n', nStart, true)
-    if not nEnd then break end
-    local sLine = sPage:sub(nStart, nEnd - 1)
-    if #aParts > 0 then
-      table.insert(aParts, sLine)
-      sLine, aParts = table.concat(aParts), {}
+local function applyPages()
+  local aParts, bFirst = {}, true
+  if _G.__vim_motions_sync then _G.__vim_motions_sync.sJournal.bValid = false end
+  for i, sPage in ipairs(aPages) do
+    local aLines = {}
+    local nStart = 1
+    while true do
+      local nEnd = sPage:find('\n', nStart, true)
+      if not nEnd then break end
+      local sLine = sPage:sub(nStart, nEnd - 1)
+      if #aParts > 0 then
+        table.insert(aParts, sLine)
+        sLine, aParts = table.concat(aParts), {}
+      end
+      table.insert(aLines, sLine)
+      nStart = nEnd + 1
     end
-    table.insert(aLines, sLine)
-    nStart = nEnd + 1
+    if nStart <= #sPage then table.insert(aParts, sPage:sub(nStart)) end
+    if i == #aPages then table.insert(aLines, table.concat(aParts)) end
+    if #aLines > 0 then
+      if not bFirst and vim.o.undolevels ~= -1 then vim.cmd('undojoin') end
+      vim.api.nvim_buf_set_lines(nBuffer, bFirst and 0 or -1, -1, true, aLines)
+      bFirst = false
+    end
   end
-  if nStart <= #sPage then table.insert(aParts, sPage:sub(nStart)) end
-  if i == #aPages then table.insert(aLines, table.concat(aParts)) end
-  if #aLines > 0 then
-    if not bFirst and vim.bo.undolevels ~= -1 then vim.cmd('undojoin') end
-    vim.api.nvim_buf_set_lines(nBuffer, bFirst and 0 or -1, -1, true, aLines)
-    bFirst = false
-  end
+end
+if nExpected == -1 then
+  -- The initial host text is the undo baseline. Preserve the local option
+  -- exactly, including inheritance from the global undolevels setting.
+  local tOptions = vim.bo[nBuffer]
+  local nUndoLevels = tOptions.undolevels
+  tOptions.undolevels = -1
+  local bOk, sError = pcall(applyPages)
+  tOptions.undolevels = nUndoLevels
+  if not bOk then error(sError) end
+  tOptions.modified = bModified
+else
+  applyPages()
 end
 )lua";
     const auto            nRevision   = m_sSession.nHostRevision;
@@ -935,9 +950,10 @@ end
     AppendMsgPackString(sArgs, "nvim_exec_lua");
     AppendMsgPackArrayHeader(sArgs, 2);
     AppendMsgPackString(sArgs, CommitLua);
-    AppendMsgPackArrayHeader(sArgs, 2);
+    AppendMsgPackArrayHeader(sArgs, 3);
     AppendMsgPackInteger(sArgs, m_sSession.nPinnedBuffer);
     AppendMsgPackString(sArgs, sPage);
+    AppendMsgPackBoolean(sArgs, m_sEditor.Send(Scintilla::GETMODIFY) != 0);
     AppendMsgPackArrayHeader(sArgs, 2);
     AppendMsgPackString(sArgs, "nvim_win_set_cursor");
     AppendMsgPackArrayHeader(sArgs, 2);

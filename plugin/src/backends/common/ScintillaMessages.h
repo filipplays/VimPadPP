@@ -36,6 +36,7 @@ constexpr UINT GETLINEINDENTPOSITION = 2128;
 constexpr UINT GETFIRSTVISIBLELINE   = 2152;
 constexpr UINT GETMARGINLEFT         = 2156;
 constexpr UINT GETMARGINRIGHT        = 2158;
+constexpr UINT GETMODIFY             = 2159;
 constexpr UINT POINTXFROMPOSITION    = 2164;
 constexpr UINT DOCLINEFROMVISIBLE    = 2221;
 constexpr UINT TEXTWIDTH             = 2276;

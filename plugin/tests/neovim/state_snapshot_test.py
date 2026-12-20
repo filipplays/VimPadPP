@@ -227,7 +227,12 @@ api.nvim_exec_lua([[
 local sDense = string.rep('x\n', 32768)
 api.nvim_exec_lua(sStageLua, {sDense, true})
 api.nvim_exec_lua(sStageLua, {'partial', false})
-api.nvim_exec_lua(sCommitLua, {-1, ' line\n'})
+api.nvim_exec_lua(sCommitLua, {-1, ' line\n', true})
+assert(api.nvim_exec_lua('return vim.bo.undolevels', {}) == 1000)
+api.nvim_input('u')
+assert(table.concat(api.nvim_buf_get_lines(0,0,-1,true), '\n') == sDense .. 'partial line\n',
+       'undo must preserve every page of the initial upload')
+assert(api.nvim_exec_lua('return vim.bo.modified', {}))
 assert(api.nvim_buf_line_count(0) == 32770)
 assert(api.nvim_buf_get_lines(0,-2,-1,true)[1] == '')
 assert(api.nvim_buf_get_lines(0,-3,-2,true)[1] == 'partial line')
@@ -267,6 +272,46 @@ api.nvim_command('edit!')
 local aReload = snapshot(aBeforeReload)
 assert(aReload[6] == 1 and aReload[3] ~= aBeforeReload[3] and aReload[7][1] == 'after reload')
 vim.fn.delete(sFile)
+
+-- A fresh clean session inherits the global undo setting. Use the same
+-- atomic commit, cursor and baseline snapshot as the Windows backend.
+api.nvim_command('enew!')
+api.nvim_exec_lua([[
+  vim.api.nvim_buf_set_name(0, vim.fn.tempname() .. '-vim-motions-buffer')
+  vim.bo.buftype = 'acwrite'
+  vim.g.vim_motions_buffer = vim.api.nvim_get_current_buf()
+]], {})
+local nOriginalUndo = api.nvim_exec_lua('return vim.bo.undolevels', {})
+local aUpload = api.nvim_call_atomic({
+  {'nvim_exec_lua', {sCommitLua, {-1, 'alpha\nbeta', false}}},
+  {'nvim_win_set_cursor', {0, {1, 0}}},
+  {'nvim_exec_lua', {sSnapshot, {-1, -1, -1, -1, true}}},
+})
+assert(aUpload[2] == vim.NIL, vim.inspect(aUpload[2]))
+assert(api.nvim_exec_lua('return vim.bo.undolevels', {}) == nOriginalUndo)
+local aBase = aUpload[1][3]
+local aText = {'alpha', 'beta'}
+local function checkUndo(sKey, sFirst, bModified)
+  api.nvim_input(sKey)
+  local aNext = snapshot(aBase)
+  aText = apply(aBase, aNext, aText)
+  aBase = aNext
+  assert(vim.deep_equal(aText, {sFirst, 'beta'}), sKey .. ' produced ' .. vim.inspect(aText))
+  assert(api.nvim_exec_lua('return vim.bo.modified', {}) == bModified)
+end
+checkUndo('u', 'alpha', false)
+checkUndo('x', 'lpha', true)
+checkUndo('u', 'alpha', false)
+checkUndo('u', 'alpha', false)
+checkUndo('<C-r>', 'lpha', true)
+-- A later host upload must still be undoable as one edit.
+api.nvim_exec_lua(sStageLua, {'external\n', true})
+api.nvim_exec_lua(sCommitLua, {aBase[1], 'change', true})
+api.nvim_input('u')
+assert(vim.deep_equal(api.nvim_buf_get_lines(0,0,-1,true), {'lpha', 'beta'}))
+api.nvim_exec_lua('vim.bo.modifiable = false', {})
+assert(not pcall(api.nvim_exec_lua, sCommitLua, {-1, 'blocked', false}))
+assert(api.nvim_exec_lua('return vim.bo.undolevels', {}) == nOriginalUndo)
 vim.fn.jobstop(nChannel)
 print(string.format('State journal checks passed: full=%d bytes, motion=%d bytes, edit=%d bytes',
                     nFullBytes, nMotionBytes, nEditBytes))
