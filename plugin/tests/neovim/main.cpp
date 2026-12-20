@@ -29,8 +29,11 @@ int main()
     }
 
     SendMessageW(hEditor, Scintilla::SETTEXT, 0, reinterpret_cast<LPARAM>("one two\r\nthree"));
+    SendMessageW(hEditor, 2014 /* SCI_SETSAVEPOINT */, 0, 0);
     SendMessageW(hEditor, Scintilla::GOTOPOS, 1, 0);
 
+    // Undo messages can show the command bar and temporarily change scrolling.
+    const LRESULT nOriginalEndAtLastLine = SendMessageW(hEditor, Scintilla::GETENDATLASTLINE, 0, 0);
     if (!pInstall(hEditor))
     {
         std::cerr << "Install failed: " << GetLastError() << '\n';
@@ -69,7 +72,33 @@ int main()
         return true;
     };
 
-    bool bOk = Check("normal", 1, 1, Scintilla::CARETSTYLE_BLOCK);
+    bool bOk       = Check("normal", 1, 1, Scintilla::CARETSTYLE_BLOCK);
+    auto CheckText = [&](const char *pLabel, const char *pExpected)
+    {
+        char aActual[128]{};
+        SendMessageW(hEditor, Scintilla::GETTEXT, sizeof(aActual), reinterpret_cast<LPARAM>(aActual));
+        if (std::string(aActual) == pExpected)
+            return true;
+        std::cerr << pLabel << " produced unexpected text: " << aActual << '\n';
+        return false;
+    };
+    SendKey('u');
+    bOk = CheckText("undo after install", "one two\r\nthree") && !SendMessageW(hEditor, Scintilla::GETMODIFY, 0, 0) &&
+          bOk;
+    SendKey('x');
+    bOk = CheckText("first edit", "oe two\r\nthree") && bOk;
+    SendKey('u');
+    SendKey('u');
+    bOk = CheckText("undo past first edit", "one two\r\nthree") && bOk;
+    SendKey(18); // Ctrl-R
+    bOk = CheckText("redo first edit", "oe two\r\nthree") && bOk;
+    if (!pUninstall(hEditor) || !pInstall(hEditor))
+        return 1;
+    SendKey('u');
+    bOk = CheckText("undo after reinstall", "oe two\r\nthree") && SendMessageW(hEditor, Scintilla::GETMODIFY, 0, 0) &&
+          bOk;
+    SendMessageW(hEditor, Scintilla::SETTEXT, 0, reinterpret_cast<LPARAM>("one two\r\nthree"));
+    SendMessageW(hEditor, Scintilla::GOTOPOS, 1, 0);
     SendKey('i');
     bOk = Check("insert", 1, 1, Scintilla::CARETSTYLE_LINE) && bOk;
     SendKey(27);
@@ -181,7 +210,6 @@ int main()
     constexpr UINT SetWrapMode = 2268;
     SendMessageW(hEditor, SetWrapMode, 1, 0);
     SendMessageW(hEditor, Scintilla::GOTOPOS, 0, 0);
-    const LRESULT nOriginalEndAtLastLine = SendMessageW(hEditor, Scintilla::GETENDATLASTLINE, 0, 0);
     SendKey('/');
     for (char cKey : std::string("needle"))
         SendKey(cKey);
