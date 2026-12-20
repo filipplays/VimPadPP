@@ -97,12 +97,15 @@ The optional [yank setting](../README.md#yank-highlighting) registers a
 buffer-local Lua `TextYankPost` callback during Neovim configuration.
 Only explicit yanks outside macro playback send a `vimpad_yank` notification.
 It carries the buffer ID, changedtick, first and last marked lines, timeout,
-RGB color and view epoch. It never includes register contents. Resuming a
+packed ARGB color, view epoch and range information. It never includes register contents. Resuming a
 document advances the view epoch so queued notifications from an earlier
 attachment cannot flash in the new view.
 
 After applying matching state, the backend maps visible Scintilla display
-rows to the inclusive line range. Blank lines and wrapped segments count.
+rows to the inclusive line range. Linewise yanks cover full rows. For
+characterwise yanks the callback derives the exclusive end byte from the
+last copied string. Block yanks use virtual columns. Scintilla maps the
+endpoints to pixels and the overlay paints each visible span separately.
 The [shared editor overlay](../plugin/src/backends/common/editor_overlay.cpp)
 clips the translucent band to the text area. EasyMotion uses the same window
 and bitmap code with a separate painter. A new yank replaces the previous

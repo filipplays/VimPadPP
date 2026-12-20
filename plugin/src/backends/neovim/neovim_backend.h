@@ -101,11 +101,14 @@ class Backend_NVIM : public Backend
         EditorOverlay sOverlay;
         EditorArea    sArea;
         int64_t       nTick = -1, nFirst = 0, nLast = 0;
+        // Linewise uses -1. Otherwise [start,end) in bytes or block columns.
+        int64_t       nStart = -1, nEnd = -1;
+        bool          bBlock   = false;
         DWORD         nColor   = 0;
         ULONGLONG     nTimeout = 0, nExpires = 0;
     } m_sYank;
     void       ClearYank();
-    EditorArea YankArea();
+    EditorArea YankArea(std::vector<RECT> *pRows = nullptr);
     void       ShowYank();
     struct Jump
     {

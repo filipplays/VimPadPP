@@ -5,8 +5,8 @@
 - Added optional [yank highlighting](../README.md#yank-highlighting) for the
   Neovim backend. Enable it with `yank_highlight = true` in the settings
   table, or customize the duration and color. The default flash lasts 150 ms.
-- Shared the overlay drawing code with EasyMotion. The flash covers visible
-  lines without editing text, changing selection or creating undo entries.
+- Shared the overlay drawing code with EasyMotion. The flash follows the copied
+  range without editing text, changing selection or creating undo entries.
 
 ## EasyMotion · 2026-12-20
 

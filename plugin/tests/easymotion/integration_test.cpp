@@ -41,7 +41,7 @@ int main()
         for (char ch : sKeys)
             send(WM_CHAR, ch);
     };
-    const std::string sText = "top\r\n  \r\n\tfirst\r\nhidden\r\n  second\r\nlast";
+    const std::string sText = "top next\r\n  \r\n\tfirst\r\nhidden\r\n  second\r\nlast";
     send(Scintilla::SETTEXT, 0, reinterpret_cast<LPARAM>(sText.c_str()));
     send(Scintilla::SETSEL);
     send(2175 /* SCI_EMPTYUNDOBUFFER */);
@@ -73,7 +73,7 @@ int main()
     };
     check("startup", 0);
     auto yankWindow = []() { return FindWindowW(L"Static", L"VimPad++ Yank"); };
-    auto checkYank  = [&](int nRows)
+    auto checkYank  = [&](int nRows, int nEnd = 0)
     {
         const auto nDeadline = GetTickCount64() + 1500;
         RECT       sBand{};
@@ -84,9 +84,11 @@ int main()
             Pump(10);
         POINT sOrigin{};
         ClientToScreen(hEditor, &sOrigin);
-        if (!GetWindowRect(yankWindow(), &sBand) || sBand.top != sOrigin.y ||
-            sBand.bottom - sBand.top != nRows * send(Scintilla::TEXTHEIGHT) || GetFocus() != hEditor ||
-            send(Scintilla::GETCURRENTPOS) != 0 || send(Scintilla::GETANCHOR) != 0)
+        if (!GetWindowRect(yankWindow(), &sBand) ||
+            (nEnd && (sBand.left != sOrigin.x + send(Scintilla::POINTXFROMPOSITION, 0, 0) ||
+                      sBand.right != sOrigin.x + send(Scintilla::POINTXFROMPOSITION, 0, nEnd))) ||
+            sBand.top != sOrigin.y || sBand.bottom - sBand.top != nRows * send(Scintilla::TEXTHEIGHT) ||
+            GetFocus() != hEditor || send(Scintilla::GETCURRENTPOS) != 0 || send(Scintilla::GETANCHOR) != 0)
         {
             std::cerr << "Yank overlay expected " << nRows << " rows, got " << sBand.bottom - sBand.top << " pixels"
                       << std::endl;
@@ -97,7 +99,7 @@ int main()
     checkYank(2);
     Pump(350);
     keys("yw");
-    checkYank(1);
+    checkYank(1, 4);
     Pump(300);
     if (!IsWindowVisible(yankWindow()))
     {

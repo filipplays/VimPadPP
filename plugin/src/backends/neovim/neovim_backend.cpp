@@ -165,14 +165,15 @@ void Backend_NVIM::ClearYank()
 }
 
 // Map only the viewport, even if the yank covers millions of document lines.
-EditorArea Backend_NVIM::YankArea()
+EditorArea Backend_NVIM::YankArea(std::vector<RECT> *pRows)
 {
     auto sArea = MeasureEditor(m_hWindow, m_hCommandBar);
     if (!sArea.nLineHeight)
         return {};
     const auto nFirst = m_sEditor.Send(Scintilla::GETFIRSTVISIBLELINE);
     const auto nCount = m_sEditor.Send(Scintilla::GETLINECOUNT);
-    int        nTop = -1, nBottom = 0;
+    int        nTop = -1, nBottom = 0, nLeft = sArea.nWidth, nRight = 0;
+    auto       point = [&](UINT nMessage, LRESULT nPos) { return static_cast<int>(m_sEditor.Send(nMessage, 0, nPos)); };
     for (int y = 0; y < sArea.nHeight; y += sArea.nLineHeight)
     {
         const auto nLine = m_sEditor.Send(Scintilla::DOCLINEFROMVISIBLE, nFirst + y / sArea.nLineHeight);
@@ -180,12 +181,49 @@ EditorArea Backend_NVIM::YankArea()
             break;
         if (nLine + 1 < m_sYank.nFirst)
             continue;
+        int x = 0, nUntil = sArea.nWidth;
+        if (m_sYank.nStart >= 0)
+        {
+            using namespace Scintilla;
+            const auto nBase   = m_sEditor.Send(POSITIONFROMLINE, nLine);
+            const auto nEol    = m_sEditor.Send(GETLINEENDPOSITION, nLine);
+            const auto nStart  = m_sYank.bBlock                ? m_sEditor.Send(FINDCOLUMN, nLine, m_sYank.nStart)
+                                 : nLine + 1 == m_sYank.nFirst ? std::min<LRESULT>(nEol, nBase + m_sYank.nStart)
+                                                               : nBase;
+            const auto nEnd    = m_sYank.bBlock               ? m_sEditor.Send(FINDCOLUMN, nLine, m_sYank.nEnd)
+                                 : nLine + 1 == m_sYank.nLast ? std::min<LRESULT>(nEol, nBase + m_sYank.nEnd)
+                                                              : nEol;
+            const int  nStartY = point(POINTYFROMPOSITION, nStart);
+            const int  nEndY   = point(POINTYFROMPOSITION, nEnd);
+            if (y < nStartY || y > nEndY)
+                continue;
+            if (y == nStartY)
+                x = std::max(0, point(POINTXFROMPOSITION, nStart) - sArea.nLeft);
+            if (y == nEndY)
+            {
+                // Give a copied line break a cell, including on empty lines.
+                const bool bNewline = !m_sYank.bBlock && nLine + 1 < m_sYank.nLast;
+                nUntil =
+                    std::min(nUntil, point(POINTXFROMPOSITION, nEnd) - sArea.nLeft + (bNewline ? sArea.nCellWidth : 0));
+            }
+            if (x >= nUntil || (m_sYank.bBlock && nStart >= nEnd))
+                continue;
+        }
         if (nTop < 0)
             nTop = y;
         nBottom = std::min(sArea.nHeight, y + sArea.nLineHeight);
+        nLeft   = std::min(nLeft, x);
+        nRight  = std::max(nRight, nUntil);
+        if (pRows)
+            pRows->push_back({x, y, nUntil, nBottom});
     }
     if (nTop < 0)
         return {};
+    if (pRows)
+        for (auto &sRow : *pRows)
+            OffsetRect(&sRow, -nLeft, -nTop);
+    sArea.nX += nLeft;
+    sArea.nWidth = nRight - nLeft;
     sArea.nY += nTop;
     sArea.nHeight = nBottom - nTop;
     return sArea;
@@ -197,17 +235,28 @@ void Backend_NVIM::ShowYank()
     if (nTick != m_sSession.nSyncedChangedTick || m_sJump.nToken || GetFocus() != m_hWindow ||
         !IsWindowVisible(m_hWindow))
         return;
-    m_sYank.sArea     = YankArea();
+    std::vector<RECT> aRows;
+    m_sYank.sArea     = YankArea(&aRows);
     const auto &sArea = m_sYank.sArea;
     if (!sArea.nHeight)
         return;
-    // UpdateLayeredWindow expects premultiplied BGRA, here at 35% opacity.
-    constexpr DWORD Alpha = 90;
-    const auto  channel = [&](unsigned nShift) { return (((m_sYank.nColor >> nShift) & 255) * Alpha / 255) << nShift; };
-    const DWORD nPixel  = (Alpha << 24) | channel(16) | channel(8) | channel(0);
+    // UpdateLayeredWindow expects premultiplied BGRA.
+    const DWORD nAlpha = m_sYank.nColor >> 24;
+    if (!nAlpha)
+        return;
+    const auto channel = [&](unsigned nShift) { return (((m_sYank.nColor >> nShift) & 255) * nAlpha / 255) << nShift; };
+    const DWORD nPixel = (nAlpha << 24) | channel(16) | channel(8) | channel(0);
     if (m_sYank.sOverlay.Show(
-            m_hWindow, sArea, L"VimPad++ Yank", [&](HDC, DWORD *pPixels)
-            { std::fill_n(pPixels, static_cast<size_t>(sArea.nWidth) * sArea.nHeight, nPixel); }))
+            m_hWindow, sArea, L"VimPad++ Yank",
+            [&](HDC, DWORD *pPixels)
+            {
+                std::fill_n(pPixels, static_cast<size_t>(sArea.nWidth) * sArea.nHeight, 0);
+                for (const auto &sRow : aRows)
+                    for (int y = sRow.top; y < sRow.bottom; ++y)
+                        std::fill_n(
+                            pPixels + static_cast<size_t>(y) * sArea.nWidth + sRow.left, sRow.right - sRow.left,
+                            nPixel);
+            }))
         m_sYank.nExpires = GetTickCount64() + m_sYank.nTimeout;
     else
         ClearYank();
@@ -445,16 +494,21 @@ bool Backend_NVIM::HandleNotification(const Value &sNotification)
     const auto &aArgs = sNotification.aItems[2].aItems;
     if (sNotification.aItems[1].sString == "vimpad_yank")
     {
-        if (!m_sYank.bEnabled || aArgs.size() != 7 || aArgs[6].nInteger != m_sYank.nViewEpoch ||
-            !std::all_of(aArgs.begin(), aArgs.end(), [](const Value &sArg) { return sArg.nType == 1; }) ||
+        if (!m_sYank.bEnabled || aArgs.size() != 10 || aArgs[6].nInteger != m_sYank.nViewEpoch ||
+            aArgs[7].nInteger < -1 || aArgs[8].nInteger < -1 ||
+            !std::all_of(
+                aArgs.begin(), aArgs.end(), [](const Value &sArg) { return sArg.nType == 1; }) ||
             aArgs[0].nInteger != m_sSession.nPinnedBuffer || aArgs[1].nInteger < 0 || aArgs[2].nInteger < 1 ||
             aArgs[3].nInteger < aArgs[2].nInteger || aArgs[4].nInteger < 1 || aArgs[4].nInteger > 60000 ||
-            aArgs[5].nInteger < 0 || aArgs[5].nInteger > 0xffffff || m_sJump.nToken || GetFocus() != m_hWindow)
+            aArgs[5].nInteger < 0 || aArgs[5].nInteger > UINT32_MAX || m_sJump.nToken || GetFocus() != m_hWindow)
             return true;
         ClearYank();
         m_sYank.nTick    = aArgs[1].nInteger;
         m_sYank.nFirst   = aArgs[2].nInteger;
         m_sYank.nLast    = aArgs[3].nInteger;
+        m_sYank.nStart   = aArgs[7].nInteger;
+        m_sYank.nEnd     = aArgs[8].nInteger;
+        m_sYank.bBlock   = aArgs[9].nInteger != 0;
         m_sYank.nTimeout = aArgs[4].nInteger;
         m_sYank.nColor   = static_cast<DWORD>(aArgs[5].nInteger);
         if (!m_sSession.nStateId)
@@ -1616,19 +1670,32 @@ local bOk, aResult = xpcall(function()
     end
     local sColor = tYank.color
     if sColor == nil then sColor = '#FFD166' end
-    if type(sColor) ~= 'string' or not sColor:match('^#%x%x%x%x%x%x$') then
-      error('yank_highlight.color must be #RRGGBB')
+    if type(sColor) ~= 'string' or (#sColor ~= 7 and #sColor ~= 9) or not sColor:match('^#%x+$') then
+      error('yank_highlight.color must be #RRGGBB or #RRGGBBAA')
     end
-    local nColor = tonumber(sColor:sub(2), 16)
+    -- Pack AARRGGBB for Windows, preserving the original opacity for RGB.
+    local sAlpha = #sColor == 9 and sColor:sub(8) or '5A'
+    local nColor = tonumber(sAlpha .. sColor:sub(2, 7), 16)
     bYank = true
     vim.api.nvim_create_autocmd('TextYankPost', {
       buffer = 0,
       callback = function(tEvent)
         if vim.v.event.operator ~= 'y' or vim.v.event.regtype == '' or vim.fn.reg_executing() ~= '' then return end
-        local nFirst = vim.api.nvim_buf_get_mark(tEvent.buf, '[')[1]
+        local aFirst = vim.api.nvim_buf_get_mark(tEvent.buf, '[')
         local nLast = vim.api.nvim_buf_get_mark(tEvent.buf, ']')[1]
+        local nStart, nEnd, nBlock = -1, -1, 0
+        local sType = vim.v.event.regtype
+        if sType == 'v' then
+          local aText = vim.v.event.regcontents
+          nStart = aFirst[2]
+          nEnd = (#aText == 1 and nStart or 0) + #aText[#aText]
+        elseif sType ~= 'V' then
+          nBlock = 1
+          nStart = vim.fn.virtcol("'[", true)[1] - 1
+          nEnd = nStart + tonumber(sType:sub(2))
+        end
         vim.rpcnotify(1, 'vimpad_yank', tEvent.buf, vim.api.nvim_buf_get_changedtick(tEvent.buf),
-                      nFirst, nLast, nTimeout, nColor, vim.g.vimpad_view_epoch or 0)
+                      aFirst[1], nLast, nTimeout, nColor, vim.g.vimpad_view_epoch or 0, nStart, nEnd, nBlock)
       end,
     })
   end

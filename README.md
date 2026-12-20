@@ -135,23 +135,27 @@ The native backend does not load these settings.
 
 ### Yank highlighting
 
-To flash copied lines, add `yank_highlight = true,` inside the table returned
+To flash copied text, add `yank_highlight = true,` inside the table returned
 by `config/vimpad.lua`. This enables a translucent gold flash for 150 ms.
 You can customize either setting with a table instead.
 
 ```lua
 return {
-  yank_highlight = { timeout_ms = 250, color = "#FFD166" },
+  yank_highlight = { timeout_ms = 250, color = "#FFD16680" },
 }
 ```
 
 Keep any existing settings in the same table. Save and select **Reload
 VimPad++ and Neovim configs**. Try `yy`, `3yy` or a Visual selection followed
-by `y`. Even a partial-line yank such as `yw` highlights the entire visible
-line. Deletes and macro playback do not trigger a flash.
+by `y`. On `one two`, starting at the first letter, `ye` highlights `one`
+and `yw` includes the following space. Linewise yanks highlight full rows,
+including every visible row for `ggyG`. Deletes and macro playback do not
+trigger a flash.
 
-Use an integer from 1 to 60000 for `timeout_ms` and a six-digit `#RRGGBB`
-color. Omit `yank_highlight` or set it to `false` to disable the feature.
+Use an integer from 1 to 60000 for `timeout_ms`. In `#RRGGBBAA`, the last
+two hex digits set opacity from `00` (transparent) to `FF` (opaque).
+`80` gives about 50% opacity. Six-digit `#RRGGBB` colors keep the
+original `5A` opacity (about 35%). Omit `yank_highlight` or set it to `false` to disable the feature.
 
 ### Neovim settings
 

@@ -64,17 +64,39 @@ vim.cmd('normal! yy')
 assert(#aEvents == 0)
 check('return {yank_highlight = true}', true, 0)
 vim.cmd('normal! 2yy')
-assert(vim.deep_equal(aEvents[1], {vim.api.nvim_get_current_buf(), vim.b.changedtick, 1, 2, 150, 0xFFD166, 0}))
+assert(vim.deep_equal(aEvents[1], {vim.api.nvim_get_current_buf(), vim.b.changedtick, 1, 2, 150, 0x5AFFD166, 0, -1, -1, 0}))
 resetYank()
 check('return {yank_highlight = {color = "#ffDD00", timeout_ms = 220}, passthrough_keys = {"<C-s>"}}', true, 1)
 vim.cmd('normal! Vjjy')
-assert(vim.deep_equal(aEvents[2], {vim.api.nvim_get_current_buf(), vim.b.changedtick, 1, 3, 220, 0xffDD00, 0}))
+assert(vim.deep_equal(aEvents[2], {vim.api.nvim_get_current_buf(), vim.b.changedtick, 1, 3, 220, 0x5AffDD00, 0, -1, -1, 0}))
 vim.cmd('normal! dd')
 vim.fn.setreg('a', 'yy')
 vim.cmd('normal! @a')
 assert(#aEvents == 2, vim.inspect(aEvents))
+vim.api.nvim_buf_set_lines(0, 0, -1, true, {'one two', 'café here', 'last'})
+local function checkRange(sKeys, nFirst, nLast, nStart, nEnd, nBlock)
+  aEvents = {}
+  vim.cmd('normal! gg0' .. sKeys)
+  assert(vim.deep_equal(aEvents[1], {vim.api.nvim_get_current_buf(), vim.b.changedtick,
+    nFirst, nLast, 220, 0x5AffDD00, 0, nStart, nEnd, nBlock or 0}), vim.inspect(aEvents))
+end
+checkRange('yw', 1, 1, 0, 4)
+checkRange('ye', 1, 1, 0, 3)
+checkRange('wy$', 1, 1, 4, 7)
+checkRange('jye', 2, 2, 0, 5)
+checkRange('lvjy', 1, 2, 1, 2)
+checkRange(string.char(22) .. 'jly', 1, 2, 0, 2, 1)
+checkRange('yG', 1, 3, -1, -1)
 resetYank()
-for _, sInvalid in ipairs({'42','{duration=1}','{color="red"}','{color=false}','{timeout_ms=0}',
+for _, sAlpha in ipairs({'00', '80', 'ff'}) do
+  check('return {yank_highlight = {color = "#123456' .. sAlpha .. '"}}', true, 0)
+  aEvents = {}
+  vim.cmd('normal! yy')
+  assert(aEvents[1][6] == tonumber(sAlpha .. '123456', 16))
+  resetYank()
+end
+for _, sInvalid in ipairs({'{color="#1234567"}','{color="#123456zz"}','{color="#123456789"}',
+                            '42','{duration=1}','{color="red"}','{color=false}','{timeout_ms=0}',
                             '{timeout_ms=0.1}','{timeout_ms=60001}'}) do
   check('return {yank_highlight = ' .. sInvalid .. '}', false)
 end
