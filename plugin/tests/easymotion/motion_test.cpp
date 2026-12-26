@@ -8,7 +8,7 @@ int main()
     using namespace EasyMotion;
     Motion sMotion;
     Target sDestination{};
-    for (size_t nCount : {0, 1, 28, 29, 785})
+    for (size_t nCount : {0, 1, 26, 27, 785})
     {
         std::vector<Target> aTargets;
         for (size_t i = 0; i < nCount; ++i)
@@ -27,15 +27,15 @@ int main()
                     (i + 1 == sHint.sLabel.size() ? Result::SELECTED : Result::PENDING));
             assert(sDestination == sHint.sTarget && sMotion.Hints().empty());
         }
-        if (nCount == 28)
+        if (nCount == 26)
         {
             std::string sOrder;
             for (const auto &sHint : aHints)
                 sOrder += sHint.sLabel;
-            assert(sOrder == "hklyuiopnm,qwertzxcvbasdgjf;");
+            assert(sOrder == "hklyuiopnmqwertzxcvbasdgjf");
         }
-        if (nCount == 29)
-            assert(aHints[26].sLabel == "f" && aHints[27].sLabel == ";h" && aHints[28].sLabel == ";k");
+        if (nCount == 27)
+            assert(aHints[24].sLabel == "j" && aHints[25].sLabel == "fh" && aHints[26].sLabel == "fk");
         if (nCount == 1)
             assert(aHints[0].sLabel == "h");
         for (auto sKey : {"?", "\x1b", "hk", ""})
