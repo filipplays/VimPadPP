@@ -160,7 +160,7 @@ int main()
     send(Scintilla::GETTEXT, sizeof(aActual), reinterpret_cast<LPARAM>(aActual));
     bOk               = bOk && aActual == sText && !send(2159 /* SCI_GETMODIFY */) && !send(2174 /* SCI_CANUNDO */);
     bOk               = pUninstall(hEditor) && bOk;
-    // Force exactly two double-key hints. Exercise a UTF-8 destination and
+    // Force double-key hints. Exercise a UTF-8 destination and
     // verify that Escape after a partial label leaves the next key alone.
     std::string sTall = "top";
     for (int i = 1; i <= 29; ++i)
@@ -177,11 +177,11 @@ int main()
     bOk = send(Scintilla::LINESONSCREEN) >= 30 && bOk;
     if (!pInstall(hEditor))
         return 2;
-    keys("\n;");
+    keys("\nf");
     check("narrow", 0, true);
     keys("\x1b");
     check("prefix escape", 0);
-    keys("\n;k");
+    keys("\nfy");
     check("two-key jump", sTall.rfind("\xc3\xa9"));
     keys("\v");
     check("focus begin", sTall.rfind("\xc3\xa9"), true);
